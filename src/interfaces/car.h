@@ -868,6 +868,8 @@ typedef struct CarElt
 #define PRM_TOE                     "toe"
 #define PRM_CAMBER                  "camber"
 #define PRM_CASTER                  "caster"
+#define PRM_CAMBERGAIN              "camber gain"
+#define PRM_CAMBERCOUPLING          "camber coupling"
 #define PRM_CA                      "stiffness"
 #define PRM_RFACTOR                 "dynamic friction"
 #define PRM_EFACTOR                 "elasticity factor"
@@ -1246,6 +1248,7 @@ typedef enum
 #define PRM_ABSINSIMU               "enable abs"
 #define PRM_ESPINSIMU               "enable esp"
 #define PRM_LIMITEDGROUNDEFFECT     "enable cliftlimit"
+#define PRM_DYNCAMBER               "dynamic camber"
 #define PRM_TCLBRAKESCALE           "tcl brake scale"
 #define PRM_TCLACCELSCALE           "tcl accel scale"
 #define PRM_TCLSLIPSCALE            "tcl slip scale"
@@ -1264,5 +1267,6 @@ typedef enum
 #define FEAT_ESPINSIMU              0x100       //ESP simulation with 500 Hz at single wheels
 #define FEAT_LIMITEDGROUNDEFFECT    0x200       //Limit for Clift is enabled
 #define FEAT_COMPOUNDS              0x400       //Tire compounds
+#define FEAT_DYNCAMBER              0x800       //camber follows wheel travel, body roll and road camber
 
 #endif /* __CARV1_H__ */

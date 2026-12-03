@@ -412,6 +412,7 @@ void SimWheelReConfig(tCar *car, int index)
         }
 
         wheel->camber = MIN(setupCamber->max, MAX(setupCamber->min, setupCamber->desired_value));
+        wheel->camberNow = wheel->camber;
         wheel->cosax = cos(wheel->relPos.ax);
         wheel->sinax = sin(wheel->relPos.ax);
         setupCamber->value = wheel->staticPos.ax;
@@ -466,6 +467,9 @@ void SimWheelUpdateRide(tCar *car, int index)
     // compute suspension travel
     RtTrackGlobal2Local(car->trkPos.seg, wheel->pos.x, wheel->pos.y, &(wheel->trkPos), TR_LPOS_SEGMENT);
     wheel->zRoad = Zroad = RtTrackHeightL(&(wheel->trkPos));
+    // on a curb inside a plan border (experimental), the border as the curb is, so
+    // the grip, the rolling resistance, the sound and the skid marks are the curb's
+    wheel->trkPos.seg = RtTrackSurfaceSegL(&(wheel->trkPos));
 
     // Wheel susp.x is not the wheel movement, look at SimSuspCheckIn, it becomes there scaled with
     // susp->spring.bellcrank, so we invert this here.
@@ -517,6 +521,39 @@ void SimWheelUpdateRide(tCar *car, int index)
         }
     }
     // ... Option TCL
+}
+
+/* Camber change from the suspension, relative to the road (rad, same sign as
+ * the setup camber: negative = top of the tyre leans in towards the car).
+ * Independent wheels: camber gain with bump travel, plus the wheel tilting
+ * with the body as it rolls. Solid axle (coupling 1): both wheels stay square
+ * to the line between their contact patches, so only the road heights under
+ * the two wheels matter. In both cases the road's own sideways slope under
+ * the wheel is taken off, so a banked corner is not counted as camber. */
+static tdble dynamicCamber(tCar *car, int index)
+{
+    tWheel *wheel = &(car->wheel[index]);
+    tAxle *axle = &(car->axle[index / 2]);
+    const tdble side = (index % 2) ? 1.0f : -1.0f; /* left wheel: outward is +y */
+
+    t3Dd normal;
+    RtTrackSurfaceNormalL(&(wheel->trkPos), &normal);
+    const tdble yaw = car->DynGCg.pos.az;
+    const tdble roadTilt = -normal.x * sin(yaw) + normal.y * cos(yaw); /* road normal along the car's y axis */
+    const tdble bodyTilt = -sin(car->DynGCg.pos.ax);
+    const tdble bump = (wheel->susp.spring.x0 - wheel->susp.x) / wheel->susp.spring.bellcrank;
+
+    const tdble independent = axle->camberGain * bump + side * (bodyTilt - roadTilt);
+    const tdble c = axle->camberCoupling;
+    if (c <= 0.0f)
+        return independent;
+
+    const tWheel *right = &(car->wheel[index & ~1]);
+    const tWheel *left = &(car->wheel[index | 1]);
+    const tdble track = left->staticPos.y - right->staticPos.y;
+    const tdble axleTilt = -atan2(left->zRoad - right->zRoad, track);
+
+    return (1.0f - c) * independent + c * side * (axleTilt - roadTilt);
 }
 
 void SimWheelUpdateForce(tCar *car, int index)
@@ -673,18 +710,15 @@ void SimWheelUpdateForce(tCar *car, int index)
     }
 
     tdble casterCamber = sin(wheel->staticPos.ay) * wheel->steer;
-    tdble camberDelta;
+    tdble camber = wheel->staticPos.ax + ((index % 2) ? casterCamber : -casterCamber);
 
-    if (index % 2)
+    if (car->features & FEAT_DYNCAMBER)
     {
-        wheel->relPos.ax = -wheel->staticPos.ax - casterCamber;
-        camberDelta = -casterCamber;
+        camber += dynamicCamber(car, index);
     }
-    else
-    {
-        wheel->relPos.ax = wheel->staticPos.ax - casterCamber;
-        camberDelta = casterCamber;
-    }
+
+    wheel->camberNow = camber;
+    wheel->relPos.ax = (index % 2) ? -camber : camber;
 
     stmp = MIN(s, 150.0f);
 
@@ -707,7 +741,7 @@ void SimWheelUpdateForce(tCar *car, int index)
         mu *= tireCond;
     }
 
-    F *= wheel->forces.z * mu * wheel->trkPos.seg->surface->kFriction * (1.0f + 0.05f * sin((-wheel->staticPos.ax + camberDelta) * 18.0f));	/* coeff */
+    F *= wheel->forces.z * mu * wheel->trkPos.seg->surface->kFriction * (1.0f + 0.05f * sin(-camber * 18.0f));	/* coeff */
 
     /* aligning torque for force feedback */
     if ( (s > 0.000001f) && (v>1.5f) )
@@ -939,6 +973,7 @@ void SimWheelUpdateTire(tCar *car, int index)
     }
 
     tWheel *wheel = &(car->wheel[index]);
+    const tdble camber = (car->features & FEAT_DYNCAMBER) ? wheel->camberNow : wheel->camber;
 
 #if 0
     tdble normalForce = wheel->forces.z;
@@ -946,29 +981,29 @@ void SimWheelUpdateTire(tCar *car, int index)
     tdble normalForce = wheel->forces.z;
     tdble adjustTemp;
 
-    if (wheel->camber == 0.0)
+    if (camber == 0.0)
         adjustTemp = 1.0 / (((wheel->pressure / 6894.60 * 5.6)) * 0.1);
     else
-        adjustTemp = 1.0 / (((wheel->pressure / 6894.60) * fabs(wheel->camber * 1150.0)) * 0.1);
+        adjustTemp = 1.0 / (((wheel->pressure / 6894.60) * fabs(camber * 1150.0)) * 0.1);
     GfLogDebug("# Adjust Temp = %.8f Wheel Index = %i\n", adjustTemp, index);
 
     if (normalForce > wheel->opLoad)
     {
-        if (wheel->camber == 0.0)
+        if (camber == 0.0)
             normalForce -= (wheel->pressure / 5894.6);
         else
-            normalForce -= (wheel->pressure / 5894.6) * fabs(wheel->camber * 1150.0);
+            normalForce -= (wheel->pressure / 5894.6) * fabs(camber * 1150.0);
     }
     else
     {
-        if (wheel->camber == 0.0)
+        if (camber == 0.0)
             normalForce += (wheel->pressure / 3894.6);
         else
-            normalForce += (wheel->pressure / 3894.6) * fabs(wheel->camber * 1150.0);
+            normalForce += (wheel->pressure / 3894.6) * fabs(camber * 1150.0);
     }
 
     GfLogDebug("# Wheel Index = %i - Wheel pressure = %.8f - Wheel Camber = %.3f - adjust = %.2f\n",
-        index, wheel->pressure, wheel->camber, (wheel->pressure / 6894.6) * fabs(wheel->camber * 1150.0));
+        index, wheel->pressure, camber, (wheel->pressure / 6894.6) * fabs(camber * 1150.0));
 #endif
     tdble slip = wheel->tireSlip;
 

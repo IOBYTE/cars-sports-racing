@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 #include <portability.h>
 #include <robottools.h>
@@ -46,6 +47,21 @@ static const char *ValStyle[] = {
 
 static tdble         sideEndWidth[2];
 static tdble         sideStartWidth[2];
+// a side's width along its segment (experimental, see TRK_ATT_EDGEMODE): whether
+// it's a spline, its slopes at the segment's start and end (m of width per m
+// along), and the segment's length, for the spline's tangents
+static bool          sideSpline[2];
+static tdble         sideStartTangent[2];
+static tdble         sideEndTangent[2];
+static tdble         sideSegLength[2];
+// how high a side's outer edge is raised above its inner edge and its tilt at the
+// segment's start and end (experimental: the side's "start height" and "end
+// height", or "height"), m, and whether the segment's side has them
+static tdble         sideStartHeight[2];
+static tdble         sideEndHeight[2];
+static bool          sideHasHeights[2];
+// the side steps with heights of their own, for WeldSideCorners
+static std::vector<tTrackSeg *> raisedSides;
 static int           sideBankType[2];
 static const char    *sideMaterial[2];
 static tTrackSurface *sideSurface[2];
@@ -67,6 +83,17 @@ static tdble barrierHeight[2];
 static tSegStyle barrierStyle[2];
 static const char *barrierMaterial[2];
 static tTrackSurface *barrierSurface[2];
+
+// a curb inside a plan border, at its inner edge (experimental, see
+// TRK_ATT_CURBSWIDTH): its widths and heights at the segment's start and end as
+// the segment sets them or carries them on, its surface's name, and the surface,
+// added to the track only once a curb uses it
+static tdble curbStartWidth[2];
+static tdble curbEndWidth[2];
+static tdble curbStartHeight[2];
+static tdble curbEndHeight[2];
+static const char *curbMaterial[2];
+static tTrackSurface *curbSurface[2];
 
 // Pits variables
 static tTrackSeg *pitEntrySeg = NULL;
@@ -97,6 +124,36 @@ inline void TSTZ(tdble z)
 {
     zmin = MIN(zmin, z);
     zmax = MAX(zmax, z);
+}
+
+/*
+ * Variable track width: the height of the center line between edges at left and
+ * right, when the center line is leftHalf from the left edge and rightHalf from
+ * the right one. Halfway when they're the same, so a track of one width builds as
+ * it always has.
+ */
+static tdble CenterHeight(tdble left, tdble right, tdble leftHalf, tdble rightHalf)
+{
+    tdble w = leftHalf + rightHalf;
+
+    if (!(w > 0) || leftHalf == rightHalf)
+        return (tdble)((left + right) / 2.0);
+
+    return right + (left - right) * rightHalf / w;
+}
+
+/*
+ * How far the inner edge of a border or side outside curSeg drifts along it, per
+ * unit of toStart, positive away from the main track (tTrackSeg::Kyi): the main
+ * track's right edge by -Kyi (Kyi is how far it moves left), its left edge and a
+ * border's or side's outer edge by Kyl + Kyi. 0 when no width changes.
+ */
+static tdble InnerDrift(const tTrackSeg *curSeg, int side)
+{
+    if (curSeg->type2 == TR_MAIN && side == TR_SIDE_RGT)
+        return 0 - curSeg->Kyi;
+
+    return curSeg->Kyl + curSeg->Kyi;
 }
 
 static tTrackSurface *AddTrackSurface(void *TrackHandle, tTrack *theTrack, const char *material)
@@ -188,6 +245,18 @@ static void InitSides(void *TrackHandle, tTrack *theTrack)
             borderStyle[side] = TR_WALL;
         }
         borderStartHeight[side] = borderEndHeight[side] = borderHeight[side];
+        // no curb inside a plan border until a segment sets one (the Main Track has
+        // none): 5 cm high, in the curb surface of its side, as the track editor has it
+        curbStartWidth[side] = curbEndWidth[side] = 0;
+        curbStartHeight[side] = curbEndHeight[side] = 0.05f;
+        curbMaterial[side] = side == TR_SIDE_RGT ? "curb-5cm-r" : "curb-5cm-l";
+        curbSurface[side] = NULL;
+        // the side's width is linear and level before the first segment
+        sideSpline[side] = false;
+        sideStartTangent[side] = sideEndTangent[side] = 0;
+        sideSegLength[side] = 0;
+        sideHasHeights[side] = false;
+        sideStartHeight[side] = sideEndHeight[side] = 0;
 
         /* Barrier parameters */
         snprintf(path, sizeof(path), "%s/%s", TRK_SECT_MAIN, SectBarrier[side]);
@@ -211,6 +280,13 @@ static void InitSides(void *TrackHandle, tTrack *theTrack)
             barrierStyle[side] = TR_FENCE2;
             barrierWidth[side] = 0;
         }
+        else if (strcmp(style, TRK_VAL_INVISIBLE) == 0)
+        {
+            // experimental: not drawn, but the cars hit it
+            barrierStyle[side] = TR_INVISIBLE;
+            barrierWidth[side] = 0;
+            barrierHeight[side] = 0;
+        }
         else
         {
             barrierStyle[side] = TR_WALL;
@@ -219,7 +295,105 @@ static void InitSides(void *TrackHandle, tTrack *theTrack)
     }
 }
 
-static void AddSides(tTrackSeg *curSeg, void *TrackHandle, tTrack *theTrack, int curStep, int steps)
+/*
+ * A spline side's width (TRK_ATT_EDGEMODE) a fraction t of the way along its
+ * segment: the Hermite curve from its start width to its end width with its slopes
+ * there, as the profile's heights are (and as the track editor has it).
+ */
+static tdble SideSplineWidth(int side, double t)
+{
+    const double t2 = t * t, t3 = t * t2;
+    const double h1 = 3 * t2 - 2 * t3, h0 = 1 - h1, h2 = t3 - 2 * t2 + t, h3 = t3 - t2;
+
+    return (tdble)(h0 * sideStartWidth[side] + h1 * sideEndWidth[side] +
+                   h2 * sideStartTangent[side] * sideSegLength[side] + h3 * sideEndTangent[side] * sideSegLength[side]);
+}
+
+/* A side step's tilt across and slopes along, from its corners' heights. */
+static void SideSlopes(tTrackSeg *s)
+{
+    if (s->startWidth > 0)
+        s->angle[TR_XS] = atan2(s->vertex[TR_SL].z - s->vertex[TR_SR].z, s->startWidth);
+    if (s->endWidth > 0)
+        s->angle[TR_XE] = atan2(s->vertex[TR_EL].z - s->vertex[TR_ER].z, s->endWidth);
+    const tdble along = s->type == TR_STR ? s->length : s->arc;
+    if (along == 0)
+        return;
+    if (s->type == TR_STR)
+    {
+        s->angle[TR_YR] = atan2(s->vertex[TR_ER].z - s->vertex[TR_SR].z, s->length);
+        s->angle[TR_YL] = atan2(s->vertex[TR_EL].z - s->vertex[TR_SL].z, s->length);
+    }
+    else
+    {
+        s->angle[TR_YR] = atan2(s->vertex[TR_ER].z - s->vertex[TR_SR].z, s->arc * s->radiusr);
+        s->angle[TR_YL] = atan2(s->vertex[TR_EL].z - s->vertex[TR_SL].z, s->arc * s->radiusl);
+    }
+    s->Kzl = (s->vertex[TR_ER].z - s->vertex[TR_SR].z) / along;
+    s->Kzw = (s->angle[TR_XE] - s->angle[TR_XS]) / along;
+}
+
+/*
+ * The main segment m's side step on a hand (TR_SIDE_RGT or TR_SIDE_LFT), past its
+ * border if it has one, or NULL when it has none.
+ */
+static tTrackSeg *SideOf(tTrackSeg *m, int side)
+{
+    tTrackSeg *e = m->side[side];
+
+    if (e && (e->type2 == TR_RBORDER || e->type2 == TR_LBORDER))
+        e = e->side[side];
+    return e && (e->type2 == TR_RSIDE || e->type2 == TR_LSIDE) ? e : NULL;
+}
+
+static bool IsRaised(const tTrackSeg *s)
+{
+    for (const tTrackSeg *r : raisedSides)
+        if (r == s)
+            return true;
+    return false;
+}
+
+/*
+ * Where one side step's outer corner is where the next one's starts but only one
+ * of them has side heights, the other's corner is moved to its height, so the side
+ * has no crack across it there (as the track editor does).
+ */
+static void WeldSideCorners(tTrack *theTrack)
+{
+    if (raisedSides.empty() || !theTrack->seg)
+        return;
+    tTrackSeg *first = theTrack->seg->next, *m = first;
+    do
+    {
+        for (int side = 0; side < 2; side++)
+        {
+            tTrackSeg *a = SideOf(m, side), *b = SideOf(m->next, side);
+            if (!a || !b || a == b)
+                continue;
+            const int start = side == TR_SIDE_RGT ? TR_SR : TR_SL, end = side == TR_SIDE_RGT ? TR_ER : TR_EL;
+            t3Dd &pa = a->vertex[end], &pb = b->vertex[start];
+            if (fabs(pa.x - pb.x) > 0.001 || fabs(pa.y - pb.y) > 0.001 || pa.z == pb.z)
+                continue;
+            const bool ra = IsRaised(a), rb = IsRaised(b);
+            if (ra == rb)
+                continue;
+            if (ra)
+            {
+                pb.z = pa.z;
+                SideSlopes(b);
+            }
+            else
+            {
+                pa.z = pb.z;
+                SideSlopes(a);
+            }
+        }
+        m = m->next;
+    } while (m != first);
+}
+
+static void AddSides(tTrackSeg *curSeg, void *TrackHandle, tTrack *theTrack, int curStep, int steps, tdble segLength)
 {
     tTrackSeg *curSide;
     tTrackSeg *mSeg;
@@ -231,6 +405,7 @@ static void AddSides(tTrackSeg *curSeg, void *TrackHandle, tTrack *theTrack, int
     tdble sw, ew, bsw, bew, bmax, bsh, beh;
     tdble minWidth;
     tdble maxWidth;
+    tdble borderDrift, sideDrift;
     int type;
     const char *style;
     tdble Kew, Kbw, Kbh;
@@ -269,6 +444,35 @@ static void AddSides(tTrackSeg *curSeg, void *TrackHandle, tTrack *theTrack, int
             sideEndWidth[side] = ew;
             sideMaterial[side] = GfParmGetStr(TrackHandle, path2, TRK_ATT_SURF, sideMaterial[side]);
             sideSurface[side] = AddTrackSurface(TrackHandle, theTrack, sideMaterial[side]);
+
+            // How its width goes along the segment: linear, or a spline its slopes at
+            // the start and end set. A spline's slope that isn't set is the side
+            // before's end slope; a linear side's are its straight line's.
+            const tdble before = sideEndTangent[side];
+            sideSegLength[side] = segLength;
+            sideSpline[side] = strcmp(GfParmGetStr(TrackHandle, path2, TRK_ATT_EDGEMODE, TRK_VAL_LINEAR), TRK_VAL_SPLINE) == 0;
+            if (sideSpline[side])
+            {
+                sideStartTangent[side] = GfParmGetNum(TrackHandle, path2, TRK_ATT_STGT, (char *)NULL, before);
+                sideEndTangent[side] = GfParmGetNum(TrackHandle, path2, TRK_ATT_ETGT, (char *)NULL, before);
+            }
+            else
+                sideStartTangent[side] = sideEndTangent[side] = segLength > 0 ? (ew - sw) / segLength : 0;
+
+            // How high its outer edge is raised: "height" sets both ends, else "start
+            // height" and "end height", one not set being 0. Not carried on to the next
+            // segment, as a side's heights aren't.
+            if (GfParmExistsParam(TrackHandle, path2, TRK_ATT_HEIGHT))
+            {
+                sideHasHeights[side] = true;
+                sideStartHeight[side] = sideEndHeight[side] = GfParmGetNum(TrackHandle, path2, TRK_ATT_HEIGHT, (char *)NULL, 0);
+            }
+            else
+            {
+                sideHasHeights[side] = GfParmExistsParam(TrackHandle, path2, TRK_ATT_SHEIGHT) || GfParmExistsParam(TrackHandle, path2, TRK_ATT_EHEIGHT);
+                sideStartHeight[side] = GfParmGetNum(TrackHandle, path2, TRK_ATT_SHEIGHT, (char *)NULL, 0);
+                sideEndHeight[side] = GfParmGetNum(TrackHandle, path2, TRK_ATT_EHEIGHT, (char *)NULL, 0);
+            }
 
             /* Border parameters */
             snprintf(path2, sizeof(path2), "%s/%s", path, SectBorder[side]);
@@ -345,6 +549,23 @@ static void AddSides(tTrackSeg *curSeg, void *TrackHandle, tTrack *theTrack, int
             borderEndHeight[side] = beh;
             borderHeight[side] = MAX(bsh, beh);
 
+            // A curb inside a plan border (experimental), the way the border's start
+            // and end values go: a start not set is the previous segment's end, an end
+            // not set is the start. Carried on whatever the border's style; it's
+            // built only on a plan border.
+            curbStartWidth[side] = GfParmGetNum(TrackHandle, path2, TRK_ATT_CURBSWIDTH, (char *)NULL, curbEndWidth[side]);
+            curbEndWidth[side] = GfParmGetNum(TrackHandle, path2, TRK_ATT_CURBEWIDTH, (char *)NULL, curbStartWidth[side]);
+            curbStartHeight[side] = GfParmGetNum(TrackHandle, path2, TRK_ATT_CURBSHEIGHT, (char *)NULL, curbEndHeight[side]);
+            curbEndHeight[side] = GfParmGetNum(TrackHandle, path2, TRK_ATT_CURBEHEIGHT, (char *)NULL, curbStartHeight[side]);
+            {
+                const char *material = GfParmGetStr(TrackHandle, path2, TRK_ATT_CURBSURF, curbMaterial[side]);
+                if (strcmp(material, curbMaterial[side]) != 0)
+                {
+                    curbMaterial[side] = material;
+                    curbSurface[side] = NULL;
+                }
+            }
+
             /* Barrier parameters */
             snprintf(path2, sizeof(path2), "%s/%s", path, SectBarrier[side]);
             barrierMaterial[side] = GfParmGetStr(TrackHandle, path2, TRK_ATT_SURF, barrierMaterial[side]);
@@ -378,6 +599,13 @@ static void AddSides(tTrackSeg *curSeg, void *TrackHandle, tTrack *theTrack, int
                 barrierWidth[side] = 0;
                 barrierHeight[side] = 0;
             }
+            else if (strcmp(style, TRK_VAL_INVISIBLE) == 0)
+            {
+                // experimental: not drawn, but the cars hit it
+                barrierStyle[side] = TR_INVISIBLE;
+                barrierWidth[side] = 0;
+                barrierHeight[side] = 0;
+            }
         }
         else
         {
@@ -392,6 +620,12 @@ static void AddSides(tTrackSeg *curSeg, void *TrackHandle, tTrack *theTrack, int
         Kew = (ew - sw) / (tdble)steps;
         ew = sw + (tdble)(curStep + 1) * Kew;
         sw = sw + (tdble)(curStep)*Kew;
+        // a spline side's width is on its curve at the step's ends
+        if (sideSpline[side] && sideSegLength[side] > 0)
+        {
+            sw = SideSplineWidth(side, (double)curStep / steps);
+            ew = SideSplineWidth(side, (double)(curStep + 1) / steps);
+        }
 
         Kbw = (bew - bsw) / (tdble)steps;
         bew = bsw + (tdble)(curStep + 1) * Kbw;
@@ -404,8 +638,12 @@ static void AddSides(tTrackSeg *curSeg, void *TrackHandle, tTrack *theTrack, int
         /* Borders */
         if ((bsw != 0.0) || (bew != 0.0))
         {
-            bmax = MAX(bsw, bew);
+            // its inner edge is the main track's edge, which drifts when the track's
+            // width changes: the widest it gets includes that
+            borderDrift = InnerDrift(curSeg, side);
+            bmax = MAX(bsw, bew + borderDrift * (curSeg->type == TR_STR ? curSeg->length : curSeg->arc));
             curBorder = (tTrackSeg *)calloc(1, sizeof(tTrackSeg));
+            curBorder->Kyi = borderDrift;
 
             if (side == 1)
             {
@@ -438,6 +676,26 @@ static void AddSides(tTrackSeg *curSeg, void *TrackHandle, tTrack *theTrack, int
             curBorder->endHeight = beh;
             curBorder->height = MAX(bsh, beh);
             curBorder->style = borderStyle[side];
+            // a curb inside a plan border (experimental): no wider than the border at
+            // the segment's ends, its widths and heights changing linearly along the
+            // segment as the border's do
+            if (borderStyle[side] == TR_PLAN)
+            {
+                const tdble cs = MAX(0.0f, MIN(curbStartWidth[side], borderStartWidth[side]));
+                const tdble ce = MAX(0.0f, MIN(curbEndWidth[side], borderEndWidth[side]));
+                if (cs > 0 || ce > 0)
+                {
+                    const tdble kw = (ce - cs) / (tdble)steps;
+                    const tdble kh = (curbEndHeight[side] - curbStartHeight[side]) / (tdble)steps;
+                    curBorder->curbStartWidth = cs + (tdble)curStep * kw;
+                    curBorder->curbEndWidth = cs + (tdble)(curStep + 1) * kw;
+                    curBorder->curbStartHeight = curbStartHeight[side] + (tdble)curStep * kh;
+                    curBorder->curbEndHeight = curbStartHeight[side] + (tdble)(curStep + 1) * kh;
+                    if (curbSurface[side] == NULL)
+                        curbSurface[side] = AddTrackSurface(TrackHandle, theTrack, curbMaterial[side]);
+                    curBorder->curbSurface = curbSurface[side];
+                }
+            }
             curBorder->envIndex = envIndex;
             curBorder->DoVfactor = DoVfactor;
             curBorder->angle[TR_XS] = curSeg->angle[TR_XS] * (tdble)type;
@@ -726,8 +984,9 @@ static void AddSides(tTrackSeg *curSeg, void *TrackHandle, tTrack *theTrack, int
             curSide->angle[TR_CS] = curSeg->angle[TR_CS];
 
             // The side's inner edge is the outer edge of curSeg (a border or the
-            // main track). If that is a tapered border the inner edge drifts.
-            curSide->Kyi = curSeg->Kyl + curSeg->Kyi;
+            // main track). If that is a tapered border, or the track's width
+            // changes, the inner edge drifts.
+            curSide->Kyi = InnerDrift(curSeg, side);
 
             // Inner edge radius at the start of the segment. Next to a border, use
             // the border's start width (its stored outer radius is the max-width
@@ -738,10 +997,13 @@ static void AddSides(tTrackSeg *curSeg, void *TrackHandle, tTrack *theTrack, int
             // Widest extent of the outer edge, measured from the inner edge at the
             // start (used for the outer radius / bounding box). Includes the drift
             // of the inner edge when it follows a tapered border.
+            // including how far the inner edge drifts over the step, as curSide->Kyi
+            // has it (written so a track of one width rounds as it always has)
+            sideDrift = curSide->Kyi * (curSeg->type == TR_STR ? curSeg->length : curSeg->arc);
             if (onBorder)
-                maxWidth = MAX(sw, ew + curSeg->endWidth - curSeg->startWidth);
+                maxWidth = MAX(sw, ew + curSeg->endWidth - curSeg->startWidth + curSeg->Kyi * (curSeg->type == TR_STR ? curSeg->length : curSeg->arc));
             else
-                maxWidth = MAX(sw, ew);
+                maxWidth = MAX(sw, ew + sideDrift);
 
             switch (curSeg->type)
             {
@@ -974,6 +1236,21 @@ static void AddSides(tTrackSeg *curSeg, void *TrackHandle, tTrack *theTrack, int
                     break;
                 }
                 break;
+            }
+
+            // its outer edge raised by the side's heights, changing linearly along the
+            // segment's steps, on top of what its inner edge and its tilt give it, as a
+            // curb's height is on top of the road's edge; then its tilt and slopes from
+            // its corners
+            if (sideHasHeights[side])
+            {
+                const tdble a = sideStartHeight[side], b = sideEndHeight[side];
+                curSide->vertex[side == TR_SIDE_RGT ? TR_SR : TR_SL].z += a + (b - a) * (tdble)curStep / (tdble)steps;
+                curSide->vertex[side == TR_SIDE_RGT ? TR_ER : TR_EL].z += a + (b - a) * (tdble)(curStep + 1) / (tdble)steps;
+                SideSlopes(curSide);
+                TSTZ(curSide->vertex[side == TR_SIDE_RGT ? TR_SR : TR_SL].z);
+                TSTZ(curSide->vertex[side == TR_SIDE_RGT ? TR_ER : TR_EL].z);
+                raisedSides.push_back(curSide);
             }
         }
 
@@ -1316,6 +1593,7 @@ static void AddPitDoors(tTrack *theTrack, void *TrackHandle, bool found)
 
             bool changeSeg = true;
             tdble offset = 0;
+            tdble mainWidth = 0;
             tTrackSeg *pitBorderSeg = NULL; // border between track and pit lane, if any
             tdble toStart = 0;
             int i = 0;
@@ -1388,21 +1666,23 @@ static void AddPitDoors(tTrack *theTrack, void *TrackHandle, bool found)
                 // The border may be tapered, so measure it at this pit rather than
                 // using its (minimum) width. Sampled at the same toStart as the side.
                 offset = pitBorderSeg ? RtTrackGetWidth(pitBorderSeg, toStart) : 0;
+                // the track's width there (variable track width): toStart is in meters
+                mainWidth = RtTrackGetWidth(mSeg, mSeg->type == TR_STR ? toStart : toStart / mSeg->radius);
 
                 switch (pits->side)
                 {
                 case TR_RGT:
                     pits->driversPits[i].pos.toRight =
                         -offset - RtTrackGetWidth(curPitSeg, toStart) + pits->width / 2.0f;
-                    pits->driversPits[i].pos.toLeft = mSeg->width - pits->driversPits[i].pos.toRight;
-                    pits->driversPits[i].pos.toMiddle = mSeg->width / 2.0f - pits->driversPits[i].pos.toRight;
+                    pits->driversPits[i].pos.toLeft = mainWidth - pits->driversPits[i].pos.toRight;
+                    pits->driversPits[i].pos.toMiddle = mainWidth / 2.0f - pits->driversPits[i].pos.toRight;
                     break;
 
                 case TR_LFT:
                     pits->driversPits[i].pos.toLeft =
                         -offset - RtTrackGetWidth(curPitSeg, toStart) + pits->width / 2.0f;
-                    pits->driversPits[i].pos.toRight = mSeg->width - pits->driversPits[i].pos.toLeft;
-                    pits->driversPits[i].pos.toMiddle = mSeg->width / 2.0f - pits->driversPits[i].pos.toLeft;
+                    pits->driversPits[i].pos.toRight = mainWidth - pits->driversPits[i].pos.toLeft;
+                    pits->driversPits[i].pos.toMiddle = mainWidth / 2.0f - pits->driversPits[i].pos.toLeft;
                     break;
                 } // switch pits->side
 
@@ -1559,7 +1839,7 @@ static void CreateSegRing(void *TrackHandle, tTrack *theTrack, tTrackSeg *start,
     tdble x1, x2, y1, y2;
     tdble al, alfl;
     tdble zsl, zsr, zel, zer, zs, ze;
-    tdble bankings, bankinge, dz;
+    tdble bankings, bankinge;
     // tdble dzl, dzr;
     tdble etgt, stgt;
     tdble etgtl, stgtl;
@@ -1579,6 +1859,14 @@ static void CreateSegRing(void *TrackHandle, tTrack *theTrack, tTrackSeg *start,
     tdble curzel, curzer, curArc, curLength, curzsl, curzsr;
     tdble grade;
 
+    // variable track width: the half widths at the segment's start and end (wel,
+    // wer: also the previous segment's end), their change each step, and the
+    // step's at its start and end
+    tdble wsl, wsr, wel, wer, dwl, dwr;
+    tdble hl, hr, hle, hre, sWidth, eWidth;
+    tdble endInner, endOuter, along;
+    tdble pel, per, cx, cy;
+
     void *segNameHash = NULL;
 
     static char path[BUFSIZE];
@@ -1592,6 +1880,7 @@ static void CreateSegRing(void *TrackHandle, tTrack *theTrack, tTrackSeg *start,
 
     width = GfParmGetNum(TrackHandle, TRK_SECT_MAIN, TRK_ATT_WIDTH, (char *)NULL, 15.0);
     wi2 = (tdble)(width / 2.0);
+    wsl = wsr = wel = wer = wi2;
 
     grade = -100000.0;
     root = (tTrackSeg *)NULL;
@@ -1741,6 +2030,38 @@ static void CreateSegRing(void *TrackHandle, tTrack *theTrack, tTrackSeg *start,
             GfHashAddStr(segNameHash, segName, segName);
         }
 
+        /* variable track width: the half widths. A start that isn't set is the
+           previous segment's end, an end that isn't set is the start, and the
+           first segment starts at half the Main Track width. */
+        pel = wel;
+        per = wer;
+        wsl = GfParmGetCurNum(TrackHandle, path, TRK_ATT_WSL, (char *)NULL, wel);
+        wsr = GfParmGetCurNum(TrackHandle, path, TRK_ATT_WSR, (char *)NULL, wer);
+        wel = GfParmGetCurNum(TrackHandle, path, TRK_ATT_WEL, (char *)NULL, wsl);
+        wer = GfParmGetCurNum(TrackHandle, path, TRK_ATT_WER, (char *)NULL, wsr);
+        wsl = MAX(wsl, (tdble)0);
+        wsr = MAX(wsr, (tdble)0);
+        wel = MAX(wel, (tdble)0);
+        wer = MAX(wer, (tdble)0);
+
+        if ((start == NULL) && (segread == 1))
+        {
+            /* the first segment's left edge, its start width from the right one */
+            xl = xr;
+            yl = yr + (wsl + wsr);
+        }
+        else if ((wsl != pel) || (wsr != per))
+        {
+            /* the width jumps where the segment starts: the center line goes on
+               where it was, and the edges are the new half widths from it */
+            cx = xr - per * sin(alf);
+            cy = yr + per * cos(alf);
+            xr = cx + wsr * sin(alf);
+            yr = cy - wsr * cos(alf);
+            xl = cx - wsl * sin(alf);
+            yl = cy + wsl * cos(alf);
+        }
+
         /* elevation and banking */
         zsl = GfParmGetCurNum(TrackHandle, path, TRK_ATT_ZSL, (char *)NULL, zsl);
         zsr = GfParmGetCurNum(TrackHandle, path, TRK_ATT_ZSR, (char *)NULL, zsr);
@@ -1757,7 +2078,7 @@ static void CreateSegRing(void *TrackHandle, tTrack *theTrack, tTrackSeg *start,
         }
         else
         {
-            zs = (tdble)((zsl + zsr) / 2.0);
+            zs = CenterHeight(zsl, zsr, wsl, wsr);
         }
 
         if (ze != -100000.0)
@@ -1770,19 +2091,18 @@ static void CreateSegRing(void *TrackHandle, tTrack *theTrack, tTrackSeg *start,
         }
         else
         {
-            ze = (tdble)((zel + zer) / 2.0);
+            ze = CenterHeight(zel, zer, wel, wer);
         }
 
-        bankings = atan2(zsl - zsr, width);
-        bankinge = atan2(zel - zer, width);
+        // banking tilts each half of the road by its own width
+        bankings = atan2(zsl - zsr, wsl + wsr);
+        bankinge = atan2(zel - zer, wel + wer);
         bankings = GfParmGetCurNum(TrackHandle, path, TRK_ATT_BKS, (char *)NULL, bankings);
         bankinge = GfParmGetCurNum(TrackHandle, path, TRK_ATT_BKE, (char *)NULL, bankinge);
-        dz = (tdble)(tan(bankings) * width / 2.0);
-        zsl = zs + dz;
-        zsr = zs - dz;
-        dz = (tdble)(tan(bankinge) * width / 2.0);
-        zel = ze + dz;
-        zer = ze - dz;
+        zsl = zs + (tdble)(tan(bankings) * wsl);
+        zsr = zs - (tdble)(tan(bankings) * wsr);
+        zel = ze + (tdble)(tan(bankinge) * wel);
+        zer = ze - (tdble)(tan(bankinge) * wer);
 
         TSTZ(zsl);
         TSTZ(zsr);
@@ -1874,10 +2194,21 @@ static void CreateSegRing(void *TrackHandle, tTrack *theTrack, tTrackSeg *start,
             }
         }
 
+        // the half widths change linearly along the segment's steps
+        dwl = (wel - wsl) / (tdble)steps;
+        dwr = (wer - wsr) / (tdble)steps;
+
         curStep = 0;
 
         while (curStep < steps)
         {
+            hl = wsl + dwl * (tdble)curStep;
+            hr = wsr + dwr * (tdble)curStep;
+            hle = hl + dwl;
+            hre = hr + dwr;
+            sWidth = hl + hr;
+            eWidth = hle + hre;
+
             tl += dtl;
             tr += dtr;
 
@@ -1914,7 +2245,9 @@ static void CreateSegRing(void *TrackHandle, tTrack *theTrack, tTrackSeg *start,
             curSeg->name = segName;
             curSeg->id = curindex;
             curSeg->penalty = penalty;
-            curSeg->width = curSeg->startWidth = curSeg->endWidth = width;
+            curSeg->startWidth = sWidth;
+            curSeg->endWidth = eWidth;
+            curSeg->width = MIN(sWidth, eWidth);
             curSeg->surface = surface;
             curSeg->envIndex = envIndex;
             curSeg->DoVfactor = DoVfactor;
@@ -1943,10 +2276,11 @@ static void CreateSegRing(void *TrackHandle, tTrack *theTrack, tTrackSeg *start,
                 curSeg->sin = sin(alf); // Precalculate these
                 curSeg->cos = cos(alf);
 
-                newxr = xr + curLength * cos(alf); /* find end coordinates */
-                newyr = yr + curLength * sin(alf);
-                newxl = xl + curLength * cos(alf);
-                newyl = yl + curLength * sin(alf);
+                /* find end coordinates: each edge moves out by its half width's change */
+                newxr = xr + curLength * cos(alf) + (hre - hr) * sin(alf);
+                newyr = yr + curLength * sin(alf) - (hre - hr) * cos(alf);
+                newxl = xl + curLength * cos(alf) - (hle - hl) * sin(alf);
+                newyl = yl + curLength * sin(alf) + (hle - hl) * cos(alf);
 
                 curSeg->vertex[TR_SR].x = xr;
                 curSeg->vertex[TR_SR].y = yr;
@@ -1968,12 +2302,17 @@ static void CreateSegRing(void *TrackHandle, tTrack *theTrack, tTrackSeg *start,
                 curSeg->angle[TR_ZE] = alf;
                 curSeg->angle[TR_YR] = atan2(curSeg->vertex[TR_ER].z - curSeg->vertex[TR_SR].z, curLength);
                 curSeg->angle[TR_YL] = atan2(curSeg->vertex[TR_EL].z - curSeg->vertex[TR_SL].z, curLength);
-                curSeg->angle[TR_XS] = atan2(curSeg->vertex[TR_SL].z - curSeg->vertex[TR_SR].z, width);
-                curSeg->angle[TR_XE] = atan2(curSeg->vertex[TR_EL].z - curSeg->vertex[TR_ER].z, width);
+                curSeg->angle[TR_XS] = atan2(curSeg->vertex[TR_SL].z - curSeg->vertex[TR_SR].z, sWidth);
+                curSeg->angle[TR_XE] = atan2(curSeg->vertex[TR_EL].z - curSeg->vertex[TR_ER].z, eWidth);
 
                 curSeg->Kzl = tan(curSeg->angle[TR_YR]);
                 curSeg->Kzw = (curSeg->angle[TR_XE] - curSeg->angle[TR_XS]) / curLength;
-                curSeg->Kyl = 0;
+                // variable track width: how fast the width changes, and how far the
+                // right edge moves left (Kyi), per meter
+                along = curLength;
+                curSeg->Kyl = along != 0 ? (eWidth - sWidth) / along : 0;
+                curSeg->Kyi = along != 0 ? (hr - hre) / along : 0;
+                curSeg->rightHalf = hr;
 
                 curSeg->rgtSideNormal.x = -sin(alf);
                 curSeg->rgtSideNormal.y = cos(alf);
@@ -1990,14 +2329,18 @@ static void CreateSegRing(void *TrackHandle, tTrack *theTrack, tTrackSeg *start,
                 curSeg->type = TR_LFT;
                 curSeg->penalty = penalty;
                 curSeg->radius = radius;
-                curSeg->radiusr = radius + wi2;
-                curSeg->radiusl = radius - wi2;
+                // radius is the center line's: the edges are their half widths from it
+                curSeg->radiusr = radius + hr;
+                curSeg->radiusl = radius - hl;
                 curSeg->arc = curArc;
                 curSeg->length = curLength;
                 curSeg->sin = 0.0; // Not used for curves
                 curSeg->cos = 0.0;
 
-                innerradius = radius - wi2;         /* left side aligned */
+                innerradius = radius - hl;          /* left side aligned */
+                // the edges' radii at the step's end
+                endInner = innerradius + (hl - hle);
+                endOuter = innerradius + (hl + hre);
                 cenx = xl - innerradius * sin(alf); /* compute center location: */
                 ceny = yl + innerradius * cos(alf);
                 curSeg->center.x = cenx;
@@ -2008,10 +2351,10 @@ static void CreateSegRing(void *TrackHandle, tTrack *theTrack, tTrackSeg *start,
                 alf += curArc;
                 curSeg->angle[TR_ZE] = alf;
 
-                newxl = cenx + innerradius * sin(alf); /* location of end */
-                newyl = ceny - innerradius * cos(alf);
-                newxr = cenx + (innerradius + width) * sin(alf); /* location of end */
-                newyr = ceny - (innerradius + width) * cos(alf);
+                newxl = cenx + endInner * sin(alf); /* location of end */
+                newyl = ceny - endInner * cos(alf);
+                newxr = cenx + endOuter * sin(alf); /* location of end */
+                newyr = ceny - endOuter * cos(alf);
 
                 curSeg->vertex[TR_SR].x = xr;
                 curSeg->vertex[TR_SR].y = yr;
@@ -2030,14 +2373,18 @@ static void CreateSegRing(void *TrackHandle, tTrack *theTrack, tTrackSeg *start,
                 curSeg->vertex[TR_EL].z = curzel;
 
                 curSeg->angle[TR_YR] =
-                    atan2(curSeg->vertex[TR_ER].z - curSeg->vertex[TR_SR].z, curArc * (innerradius + width));
+                    atan2(curSeg->vertex[TR_ER].z - curSeg->vertex[TR_SR].z, curArc * (innerradius + sWidth));
                 curSeg->angle[TR_YL] = atan2(curSeg->vertex[TR_EL].z - curSeg->vertex[TR_SL].z, curArc * innerradius);
-                curSeg->angle[TR_XS] = atan2(curSeg->vertex[TR_SL].z - curSeg->vertex[TR_SR].z, width);
-                curSeg->angle[TR_XE] = atan2(curSeg->vertex[TR_EL].z - curSeg->vertex[TR_ER].z, width);
+                curSeg->angle[TR_XS] = atan2(curSeg->vertex[TR_SL].z - curSeg->vertex[TR_SR].z, sWidth);
+                curSeg->angle[TR_XE] = atan2(curSeg->vertex[TR_EL].z - curSeg->vertex[TR_ER].z, eWidth);
 
-                curSeg->Kzl = tan(curSeg->angle[TR_YR]) * (innerradius + width);
+                curSeg->Kzl = tan(curSeg->angle[TR_YR]) * (innerradius + sWidth);
                 curSeg->Kzw = (curSeg->angle[TR_XE] - curSeg->angle[TR_XS]) / curArc;
-                curSeg->Kyl = 0;
+                // variable track width: per radian
+                along = curArc;
+                curSeg->Kyl = along != 0 ? (eWidth - sWidth) / along : 0;
+                curSeg->Kyi = along != 0 ? (hr - hre) / along : 0;
+                curSeg->rightHalf = hr;
 
                 /* to find the boundary */
                 al = (tdble)(curArc / 36.0);
@@ -2046,10 +2393,14 @@ static void CreateSegRing(void *TrackHandle, tTrack *theTrack, tTrackSeg *start,
                 for (int j = 0; j < 36; j++)
                 {
                     alfl += al;
-                    x1 = curSeg->center.x + (innerradius)*cos(alfl); /* location of end */
-                    y1 = curSeg->center.y + (innerradius)*sin(alfl);
-                    x2 = curSeg->center.x + (innerradius + width) * cos(alfl); /* location of end */
-                    y2 = curSeg->center.y + (innerradius + width) * sin(alfl);
+                    // the edges' radii there, as they change along the step
+                    tdble f = (tdble)(j + 1) / 36.0f;
+                    tdble ri = innerradius + (endInner - innerradius) * f;
+                    tdble ro = (innerradius + sWidth) + (endOuter - (innerradius + sWidth)) * f;
+                    x1 = curSeg->center.x + (ri)*cos(alfl); /* location of end */
+                    y1 = curSeg->center.y + (ri)*sin(alfl);
+                    x2 = curSeg->center.x + ro * cos(alfl); /* location of end */
+                    y2 = curSeg->center.y + ro * sin(alfl);
                     TSTX(x1);
                     TSTX(x2);
                     TSTY(y1);
@@ -2063,14 +2414,18 @@ static void CreateSegRing(void *TrackHandle, tTrack *theTrack, tTrackSeg *start,
                 curSeg->type = TR_RGT;
                 curSeg->penalty = penalty;
                 curSeg->radius = radius;
-                curSeg->radiusr = radius - wi2;
-                curSeg->radiusl = radius + wi2;
+                // radius is the center line's: the edges are their half widths from it
+                curSeg->radiusr = radius - hr;
+                curSeg->radiusl = radius + hl;
                 curSeg->arc = curArc;
                 curSeg->length = curLength;
                 curSeg->sin = 0.0; // Not used for curves
                 curSeg->cos = 0.0;
 
-                innerradius = radius - wi2;         /* right side aligned */
+                innerradius = radius - hr;          /* right side aligned */
+                // the edges' radii at the step's end
+                endInner = innerradius + (hr - hre);
+                endOuter = innerradius + (hr + hle);
                 cenx = xr + innerradius * sin(alf); /* compute center location */
                 ceny = yr - innerradius * cos(alf);
                 curSeg->center.x = cenx;
@@ -2081,10 +2436,10 @@ static void CreateSegRing(void *TrackHandle, tTrack *theTrack, tTrackSeg *start,
                 alf -= curSeg->arc;
                 curSeg->angle[TR_ZE] = alf;
 
-                newxl = cenx - (innerradius + width) * sin(alf); /* location of end */
-                newyl = ceny + (innerradius + width) * cos(alf);
-                newxr = cenx - innerradius * sin(alf); /* location of end */
-                newyr = ceny + innerradius * cos(alf);
+                newxl = cenx - endOuter * sin(alf); /* location of end */
+                newyl = ceny + endOuter * cos(alf);
+                newxr = cenx - endInner * sin(alf); /* location of end */
+                newyr = ceny + endInner * cos(alf);
 
                 curSeg->vertex[TR_SR].x = xr;
                 curSeg->vertex[TR_SR].y = yr;
@@ -2104,13 +2459,17 @@ static void CreateSegRing(void *TrackHandle, tTrack *theTrack, tTrackSeg *start,
 
                 curSeg->angle[TR_YR] = atan2(curSeg->vertex[TR_ER].z - curSeg->vertex[TR_SR].z, curArc * innerradius);
                 curSeg->angle[TR_YL] =
-                    atan2(curSeg->vertex[TR_EL].z - curSeg->vertex[TR_SL].z, curArc * (innerradius + width));
-                curSeg->angle[TR_XS] = atan2(curSeg->vertex[TR_SL].z - curSeg->vertex[TR_SR].z, width);
-                curSeg->angle[TR_XE] = atan2(curSeg->vertex[TR_EL].z - curSeg->vertex[TR_ER].z, width);
+                    atan2(curSeg->vertex[TR_EL].z - curSeg->vertex[TR_SL].z, curArc * (innerradius + sWidth));
+                curSeg->angle[TR_XS] = atan2(curSeg->vertex[TR_SL].z - curSeg->vertex[TR_SR].z, sWidth);
+                curSeg->angle[TR_XE] = atan2(curSeg->vertex[TR_EL].z - curSeg->vertex[TR_ER].z, eWidth);
 
                 curSeg->Kzl = tan(curSeg->angle[TR_YR]) * innerradius;
                 curSeg->Kzw = (curSeg->angle[TR_XE] - curSeg->angle[TR_XS]) / curArc;
-                curSeg->Kyl = 0;
+                // variable track width: per radian
+                along = curArc;
+                curSeg->Kyl = along != 0 ? (eWidth - sWidth) / along : 0;
+                curSeg->Kyi = along != 0 ? (hr - hre) / along : 0;
+                curSeg->rightHalf = hr;
 
                 /* to find the boundaries */
                 al = (tdble)(curSeg->arc / 36.0);
@@ -2119,10 +2478,14 @@ static void CreateSegRing(void *TrackHandle, tTrack *theTrack, tTrackSeg *start,
                 for (int j = 0; j < 36; j++)
                 {
                     alfl -= al;
-                    x1 = curSeg->center.x + (innerradius + width) * cos(alfl); /* location of end */
-                    y1 = curSeg->center.y + (innerradius + width) * sin(alfl);
-                    x2 = curSeg->center.x + innerradius * cos(alfl); /* location of end */
-                    y2 = curSeg->center.y + innerradius * sin(alfl);
+                    // the edges' radii there, as they change along the step
+                    tdble f = (tdble)(j + 1) / 36.0f;
+                    tdble ri = innerradius + (endInner - innerradius) * f;
+                    tdble ro = (innerradius + sWidth) + (endOuter - (innerradius + sWidth)) * f;
+                    x1 = curSeg->center.x + ro * cos(alfl); /* location of end */
+                    y1 = curSeg->center.y + ro * sin(alfl);
+                    x2 = curSeg->center.x + ri * cos(alfl); /* location of end */
+                    y2 = curSeg->center.y + ri * sin(alfl);
                     TSTX(x1);
                     TSTX(x2);
                     TSTY(y1);
@@ -2132,7 +2495,7 @@ static void CreateSegRing(void *TrackHandle, tTrack *theTrack, tTrackSeg *start,
                 break;
             }
 
-            AddSides(curSeg, TrackHandle, theTrack, curStep, steps);
+            AddSides(curSeg, TrackHandle, theTrack, curStep, steps, length);
 
             totLength += curSeg->length;
             xr = newxr;
@@ -2257,6 +2620,36 @@ static void InitCurbRoughness(tTrack *theTrack)
 /*
  * Read version 4 track segments
  */
+/*
+ * Gives each border step with a curb inside it (experimental) its curbSeg: a copy
+ * of the step, finished, with the curb's surface, for what looks up the surface
+ * under a wheel (RtTrackSurfaceSegL()), so the cars grip, sound and leave marks as
+ * on the curb there.
+ */
+static void InitRunoffCurbs(tTrack *theTrack)
+{
+    tTrackSeg *mseg = theTrack->seg;
+    for (int i = 0; i < theTrack->nseg; i++, mseg = mseg->next)
+    {
+        for (int side = 0; side < 2; side++)
+        {
+            tTrackSeg *b = mseg->side[side];
+            if (b == NULL || (b->type2 != TR_RBORDER && b->type2 != TR_LBORDER) || b->curbSurface == NULL)
+                continue;
+            tTrackSeg *c = (tTrackSeg *)malloc(sizeof(tTrackSeg));
+            if (c == NULL)
+                GfFatal("InitRunoffCurbs: Memory allocation failed\n");
+            *c = *b;
+            c->surface = b->curbSurface;
+            c->curbSeg = NULL;
+            // owned by the border: none of the border's own
+            c->barrier[0] = c->barrier[1] = NULL;
+            c->ext = NULL;
+            b->curbSeg = c;
+        }
+    }
+}
+
 void ReadTrack4(tTrack *theTrack, void *TrackHandle, tRoadCam **camList, int ext)
 {
     tTrackSeg *curSeg = NULL;
@@ -2270,7 +2663,11 @@ void ReadTrack4(tTrack *theTrack, void *TrackHandle, tRoadCam **camList, int ext
     // Decide step length
     GlobalStepLen = GfParmGetNum(TrackHandle, TRK_SECT_MAIN, TRK_ATT_PROFSTEPSLEN, (char *)NULL, 0);
     // Chop all the track to uniform length sub-segments
+    raisedSides.clear();
     CreateSegRing(TrackHandle, theTrack, (tTrackSeg *)NULL, (tTrackSeg *)NULL, ext);
+    // no crack where a side with heights meets one without
+    WeldSideCorners(theTrack);
+    raisedSides.clear();
     // Where each rough curb's ripple starts, and its wavelength
     InitCurbRoughness(theTrack);
     // Check for the limits of the pit
@@ -2432,4 +2829,8 @@ void ReadTrack4(tTrack *theTrack, void *TrackHandle, tRoadCam **camList, int ext
             curCam->pos.z -= zmin;
         } while (curCam != *camList);
     }
+
+    // the curbs inside plan borders as copies of their borders, now that the
+    // borders are finished and in place
+    InitRunoffCurbs(theTrack);
 }

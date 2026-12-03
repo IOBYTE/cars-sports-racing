@@ -30,6 +30,7 @@ struct RacelineSegment
     vec2d l;	// left track border
     vec2d r;	// right track border
     double lane;	// 0.0: left, 1.0: right
+    double width;	// the track's width here
 };
 
 static const double SegLength = 2.0;
@@ -38,6 +39,9 @@ static int nSegments = 0;
 static double SideDistExt = 2.0; // Security distance wrt outside
 static double SideDistInt = 2.0; // Security distance wrt inside
 static double trackWidth = 0.0;
+// whether the track's width changes (variable track width, version 4): the
+// distances from the edges are then kept with the width where the point is
+static bool variableWidth = false;
 static const double SecurityR = 100.0; // Security radius
 
 static void SplitTrack(tTrack *ptrack)
@@ -55,6 +59,15 @@ static void SplitTrack(tTrack *ptrack)
     } while (ptrack->seg != seg);
 
     trackWidth = seg->width;
+    variableWidth = false;
+    {
+        const tTrackSeg *s = first;
+        do {
+            if (s->startWidth != trackWidth || s->endWidth != trackWidth || s->Kyi != 0)
+                variableWidth = true;
+            s = s->next;
+        } while (s != first);
+    }
     nSegments = (int) floor(ptrack->length/SegLength);
     rlseg = new RacelineSegment[nSegments];
 
@@ -80,6 +93,7 @@ static void SplitTrack(tTrack *ptrack)
                 rlseg[currentSegId].r.y = seg->vertex[TR_SR].y + dyr *curSegLen;
                 rlseg[currentSegId].t = (rlseg[currentSegId].l + rlseg[currentSegId].r) / 2.0;
                 rlseg[currentSegId].lane = 0.5;
+                rlseg[currentSegId].width = seg->startWidth + seg->Kyl * curSegLen;
 
                 currentSegId++;
                 lastSegLen = curSegLen;
@@ -100,8 +114,21 @@ static void SplitTrack(tTrack *ptrack)
                 double phi = curSegLen*dphi;
                 rlseg[currentSegId].l = l.rotate(c, phi);
                 rlseg[currentSegId].r = r.rotate(c, phi);
+                // variable track width: the edges drift along the curve, the right
+                // one by Kyi and the left one by Kyl + Kyi, outward on a right curve
+                const double a = fabs(phi);
+                if (seg->Kyl != 0 || seg->Kyi != 0)
+                {
+                    const double sign = (seg->type == TR_LFT) ? -1.0 : 1.0;
+                    vec2d ul = rlseg[currentSegId].l - c, ur = rlseg[currentSegId].r - c;
+                    ul = ul / ul.len();
+                    ur = ur / ur.len();
+                    rlseg[currentSegId].l = rlseg[currentSegId].l + ul * (sign * (seg->Kyl + seg->Kyi) * a);
+                    rlseg[currentSegId].r = rlseg[currentSegId].r + ur * (sign * seg->Kyi * a);
+                }
                 rlseg[currentSegId].t = (rlseg[currentSegId].l + rlseg[currentSegId].r) / 2.0;
                 rlseg[currentSegId].lane = 0.5;
+                rlseg[currentSegId].width = seg->startWidth + seg->Kyl * a;
 
                 currentSegId++;
                 lastSegLen = curSegLen;
@@ -170,8 +197,9 @@ static void AdjustRadius(int prev, int i, int next, double TargetRInverse, doubl
     {
         rlseg[i].lane += (dLane / dRInverse) * TargetRInverse;
 
-        double ExtLane = (SideDistExt + Security) / trackWidth;
-        double IntLane = (SideDistInt + Security) / trackWidth;
+        const double width = variableWidth ? rlseg[i].width : trackWidth;
+        double ExtLane = (SideDistExt + Security) / width;
+        double IntLane = (SideDistInt + Security) / width;
         if (ExtLane > 0.5)
             ExtLane = 0.5;
         if (IntLane > 0.5)

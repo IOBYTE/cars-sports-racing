@@ -128,6 +128,18 @@ ROBOTTOOLS_API void RtTrackGlobal2Local(tTrackSeg *segment, tdble X, tdble Y, tT
 ROBOTTOOLS_API tdble RtTrackHeightL(tTrkLocPos *p);
 
 /*
+ * How high a curb inside a plan border (experimental) lifts the track at the
+ * Local position p (included in RtTrackHeightL): 0 off such a curb
+ */
+ROBOTTOOLS_API tdble RtTrackRunoffCurbHeightL(tTrkLocPos *p);
+
+/*
+ * The segment whose surface is under the Local position p: on a curb inside a
+ * plan border (experimental), the border with the curb's surface (curbSeg)
+ */
+ROBOTTOOLS_API tTrackSeg *RtTrackSurfaceSegL(tTrkLocPos *p);
+
+/*
  * Returns the absolute height in meters of the road
  * at the Global position (segment, X, Y)
  */

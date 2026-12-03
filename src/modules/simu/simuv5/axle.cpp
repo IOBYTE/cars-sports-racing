@@ -32,6 +32,11 @@ void SimAxleConfig(tCar *car, int index)
 
 	axle->xpos = GfParmGetNum(hdle, AxleSect[index], PRM_XPOS, (char*)NULL, 0.0f);
 	axle->I    = GfParmGetNum(hdle, AxleSect[index], PRM_INERTIA, (char*)NULL, 0.15f);
+	/* "camber gain" is given in deg/m, so GfParm converts it to rad/m */
+	axle->camberGain = GfParmGetNum(hdle, AxleSect[index], PRM_CAMBERGAIN, "deg/m", 0.0f);
+	axle->camberGain = MIN(3.5f, MAX(-3.5f, axle->camberGain)); /* about +-200 deg/m */
+	axle->camberCoupling = GfParmGetNum(hdle, AxleSect[index], PRM_CAMBERCOUPLING, (char*)NULL, 0.0f);
+	axle->camberCoupling = MIN(1.0f, MAX(0.0f, axle->camberCoupling));
 	
 	setupRideHeightR->desired_value = setupRideHeightR->min = setupRideHeightR->max = 0.20f;
     GfParmGetNumWithLimits(hdle,wheelsect[index*2], PRM_RIDEHEIGHT, (char*)NULL, &(setupRideHeightR->desired_value), &(setupRideHeightR->min), &(setupRideHeightR->max));

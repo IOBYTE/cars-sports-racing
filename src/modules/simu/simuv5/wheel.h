@@ -80,6 +80,7 @@ typedef struct
     tdble   casterTrail;   /* caster's mechanical trail: how far ahead of the tire's contact patch the steering axis meets the ground */
     tdble	mass;		/* total wheel mass (incl. brake) (unsprung mass) */
     tdble	camber;		/* camber, negative toward exterior on both sides */
+    tdble	camberNow;	/* camber this step, with steering, travel and roll (same sign as camber) */
     tdble	pressure;	/* tire pressure */
 
     tdble   Ttire;      /* tire temperature in K */

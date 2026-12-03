@@ -395,7 +395,7 @@ void copyVertexArraysSurface(ob_t &destob, int destSurfIdx, const ob_t &srcob, i
     const int firstDestIdx = destSurfIdx * 3;
     const int firstSrcIdx = srcSurfIdx * 3;
 
-    for (int off = 0; off < 5; off++)
+    for (int off = 0; off < 3; off++)
     {
         destob.vertexarray[firstDestIdx + off] = srcob.vertexarray[firstSrcIdx + off];
 
@@ -861,6 +861,8 @@ void terrainSplitOb(std::list<ob_t> &objects, std::list<ob_t>::iterator &it)
         }
 
         int numNewPts = curNewPtIdx;
+        pttmp.resize(numNewPts);
+        snorm.resize(numNewPts);
 
         tob.numvert = numNewPts;
         tob.numvertice = numNewPts;

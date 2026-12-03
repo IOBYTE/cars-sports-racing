@@ -370,6 +370,7 @@ std::ostream &operator << (std::ostream &out, tSegStyle style)
             style == TR_FENCE2 ? "TR_FENCE2" :
             style == TR_PITBUILDING ? "TR_PITBUILDING" :
             style == TR_NO_BARRIER ? "TR_NO_BARRIER" :
+            style == TR_INVISIBLE ? "TR_INVISIBLE" :
             std::to_string(style));
 
     return out;
@@ -452,6 +453,16 @@ void dumpSeg(std::ofstream &ofs,const tTrackSeg *seg, const std::string & indent
     {
         ofs << indent << "surface" << std::endl;
         ofs << indent << "    material  " << (seg->surface->material ? seg->surface->material : "none") << std::endl;
+    }
+    // a curb inside a plan border (experimental), only where there is one
+    if (seg->curbSurface)
+    {
+        ofs << indent << "curb" << std::endl;
+        ofs << indent << "    startWidth  " << seg->curbStartWidth << std::endl;
+        ofs << indent << "    endWidth    " << seg->curbEndWidth << std::endl;
+        ofs << indent << "    startHeight " << seg->curbStartHeight << std::endl;
+        ofs << indent << "    endHeight   " << seg->curbEndHeight << std::endl;
+        ofs << indent << "    material    " << (seg->curbSurface->material ? seg->curbSurface->material : "none") << std::endl;
     }
 //    if (seg->next)
 //        ofs << indent << "next         " << std::hex << seg->next << std::dec << std::endl;

@@ -384,6 +384,10 @@ freeSeg(tTrackSeg *seg)
         freeSeg(seg->rside);
     }
 
+    // the border as its curb is (experimental): a plain copy, owning nothing
+    if (seg->curbSeg)
+        free(seg->curbSeg);
+
     free(seg);
 }
 

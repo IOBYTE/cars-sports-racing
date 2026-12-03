@@ -31,6 +31,8 @@ typedef struct
     tSuspension arbSusp;	/* anti-roll bar */
     tSuspension heaveSusp;  /* heave/3rd/central spring */
     tdble	wheight0;
+    tdble	camberGain;     /* camber change per metre of bump travel (rad/m), negative = more negative camber in bump */
+    tdble	camberCoupling; /* 0 = independent wheels, 1 = solid axle: both wheels share the line between the contact patches */
 
     /* dynamic */
     tdble	force[2]; /* right and left */

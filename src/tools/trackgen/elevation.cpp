@@ -90,6 +90,17 @@ tdble GetElevation(tdble x, tdble y, tdble z)
 	if (ElvOk) {
 		int iX = (int)(x * kX + dX);
 		int iY = (int)(y * kY + dY);
+		/* a point outside the map reads the map's nearest edge pixel, not past the image */
+		if (iX < 0) {
+			iX = 0;
+		} else if (iX >= width) {
+			iX = width - 1;
+		}
+		if (iY < 0) {
+			iY = 0;
+		} else if (iY >= height) {
+			iY = height - 1;
+		}
 		/* RGBA */
 		int clr = ElvImage[4 * (iY * width + iX)];
 		return (tdble)clr * kZ + dZ;

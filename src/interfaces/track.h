@@ -144,6 +144,13 @@
 #define TRK_SECT_TERRAIN            "Graphic/Terrain Generation"
 
 #define TRK_ATT_TSTEP               "track step"
+/* experimental: how trackgen builds the road's surface (the track editor's 3D
+   view builds it the same way; the track loader and the physics don't read them) */
+#define TRK_ATT_ROADLANES           "road lanes"
+#define TRK_ATT_STEPSPACING         "step spacing"
+#define TRK_ATT_MINSTEP             "min step"
+#define TRK_ATT_TEXALONG            "texture along"
+#define TRK_VAL_EACHLINE            "each line"
 #define TRK_ATT_BMARGIN             "border margin"
 #define TRK_ATT_BSTEP               "border step"
 #define TRK_ATT_ORIENT              "orientation"
@@ -227,6 +234,12 @@
 #define TRK_ATT_GRADE               "grade"
 #define TRK_ATT_BKS                 "banking start"
 #define TRK_ATT_BKE                 "banking end"
+/* variable track width (version 4): the main track's half widths, from the
+   center line to its left and right edges, at the segment's start and end */
+#define TRK_ATT_WSL                 "width start left"
+#define TRK_ATT_WSR                 "width start right"
+#define TRK_ATT_WEL                 "width end left"
+#define TRK_ATT_WER                 "width end right"
 #define TRK_ATT_ID                  "id"
 #define TRK_ATT_PROFIL              "profil"
 #define TRK_ATT_PROFSTEPS           "profil steps"
@@ -270,6 +283,23 @@
 #define TRK_ATT_SHEIGHT             "start height"
 #define TRK_ATT_EHEIGHT             "end height"
 #define TRK_ATT_BANKTYPE            "banking type"
+/* a side's width along its segment (experimental): "linear" (the default) or
+   "spline", a curve its width's slopes at the segment's start and end set, in %
+   (m of width per 100 m along), as the profile's heights are set by its tangents */
+#define TRK_ATT_EDGEMODE            "edge mode"
+#define TRK_ATT_STGT                "start tangent"
+#define TRK_ATT_ETGT                "end tangent"
+/* a curb inside a plan border, at its inner edge next to the road (experimental):
+   its widths and heights (of its outer edge) at the segment's start and end, and
+   its surface. A start not set is the previous segment's end, an end not set is
+   the start; carried on whatever the border's style, used only on a plan border
+   and never wider than it. trackgen builds it, and RtTrackHeightL() and the
+   physics have it too (its height, slope and surface). */
+#define TRK_ATT_CURBSWIDTH          "curb start width"
+#define TRK_ATT_CURBEWIDTH          "curb end width"
+#define TRK_ATT_CURBSHEIGHT         "curb start height"
+#define TRK_ATT_CURBEHEIGHT         "curb end height"
+#define TRK_ATT_CURBSURF            "curb surface"
 
 #define TRK_VAL_PLAN                "plan"
 #define TRK_VAL_WALL                "wall"
@@ -279,6 +309,8 @@
 #define TRK_VAL_FENCE2              "fence2"
 #define TRK_VAL_NO_BARRIER          "no barrier"
 #define TRK_VAL_PITBUILDING         "pit building"
+/* a barrier nothing is drawn for, but that the cars still hit (experimental) */
+#define TRK_VAL_INVISIBLE           "invisible"
 
 
 #define TRK_SECT_CAM                "Cameras"
@@ -357,7 +389,8 @@ typedef struct trackSurface
     X(PITBUILDING)      /**< Pit building wall (barrier only) */ \
     X(NO_BARRIER)       /**< No Barrier (barrier only) */ \
     X(FENCE1)           /**< Fence (no width) (barrier only) (1 sided geometry) (same texture on both sides) */ \
-    X(FENCE2)           /**< Fence (no width) (barrier only) (1 sided geometry) (different texture on each side) */
+    X(FENCE2)           /**< Fence (no width) (barrier only) (1 sided geometry) (different texture on each side) */ \
+    X(INVISIBLE)        /**< Invisible (no width, no height) (barrier only): not drawn, but the cars hit it (experimental) */
 
 enum tSegStyle
 {
@@ -430,6 +463,7 @@ typedef struct trackSeg
                                         - TR_FENCE2
                                         - TR_PITBUILDING
                                         - TR_NO_BARRIER
+                                        - TR_INVISIBLE
                                 */
 
     tdble length;               /**< Length in meters of the middle of the track */
@@ -560,6 +594,31 @@ typedef struct trackSeg
         from the start of the segment. */
     tdble   roughOffset;
     tdble   roughWaveLen;
+
+    /** Main segments, version 4 tracks: how far the center line is from the right
+        edge at the start of the segment (m). With variable track width the halves
+        either side of it can differ, so it needn't be halfway between the edges.
+        toStart along, it's rightHalf - Kyi * toStart. 0 when the loader doesn't set
+        it (older tracks, sides and borders): the center line is then halfway across.
+        Last so existing field offsets don't move. */
+    tdble   rightHalf;
+
+    /** Plan borders, version 4 tracks (experimental): a curb inside the border at
+        its inner edge, next to the road ("curb start width" and the others in the
+        Border): its widths and the heights of its outer edge at the step's start
+        and end (m), and its surface. 0 wide and NULL for none. trackgen builds
+        it; RtTrackHeightL() and the physics have it too. Last so existing field
+        offsets don't move. */
+    tdble   curbStartWidth;
+    tdble   curbEndWidth;
+    tdble   curbStartHeight;
+    tdble   curbEndHeight;
+    tTrackSurface *curbSurface;
+    /** The border as its curb is: a copy of this segment with the curb's surface,
+        for what looks up the surface under a wheel (RtTrackSurfaceSegL(): the
+        physics' grip, the sound, the skid marks), so they find the curb's. NULL
+        without a curb, and in the copy itself. */
+    struct trackSeg *curbSeg;
 
 } tTrackSeg;
 

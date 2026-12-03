@@ -293,6 +293,97 @@ void spacing(int e, int n)
 }
 /*-spacing-----------------------------------------------------------------*/
 
+/* Below this, a length or an area is zero for the mesh's geometry (as TORCS's easymesh) */
+static const double GEOMETRY_EPSILON = 1e-10;
+
+/* Whether the points first and second lie strictly on opposite sides of the line
+   from lineStart to lineEnd (as TORCS's easymesh) */
+static bool nodesAreOnOppositeSides(struct nod *lineStart, struct nod *lineEnd, struct nod *first, struct nod *second)
+{
+    const double firstArea = area(lineStart, lineEnd, first);
+    const double secondArea = area(lineStart, lineEnd, second);
+    return (firstArea > GEOMETRY_EPSILON && secondArea < -GEOMETRY_EPSILON) ||
+           (firstArea < -GEOMETRY_EPSILON && secondArea > GEOMETRY_EPSILON);
+}
+
+/* Whether two line segments cross each other away from their ends (as TORCS's easymesh) */
+static bool segmentsProperlyIntersect(struct nod *firstStart, struct nod *firstEnd, struct nod *secondStart,
+                                      struct nod *secondEnd)
+{
+    return nodesAreOnOppositeSides(firstStart, firstEnd, secondStart, secondEnd) &&
+           nodesAreOnOppositeSides(secondStart, secondEnd, firstStart, firstEnd);
+}
+
+/*=========================================================================*/
+/*-----------------------------------------------------------------------+
+|  Makes the boundary side between the nodes n0 and n1 a side of the     |
+|  mesh, and marks it (as TORCS's easymesh recoverConstraintSide). Once  |
+|  both its nodes are in, a boundary side is usually already in the      |
+|  mesh; where two boundaries come very close, it can be missing, and    |
+|  the boundary leaks: triangles can then cross it, or terrain can go    |
+|  missing. The free sides crossing it are flipped, one at a time, until |
+|  it's there. Returns the side, or OFF when it can't be made.           |
++-----------------------------------------------------------------------*/
+static int recoverConstraintSide(int n0, int n1, int mark)
+{
+    const int maximumFlips = Ns * 2;
+
+    for (int flips = 0; flips <= maximumFlips; flips++)
+    {
+        int s;
+        for (s = 3; s < Ns; s++)
+        {
+            if ((side[s].c == n0 && side[s].d == n1) || (side[s].c == n1 && side[s].d == n0))
+            {
+                side[s].mark = mark;
+                return s;
+            }
+        }
+        /* flip a free side that crosses it, where the two triangles on it make a
+           convex quadrilateral and its other diagonal doesn't cross it too */
+        for (s = 3; s < Ns; s++)
+        {
+            if (side[s].mark != 0 || side[s].ea == OFF || side[s].eb == OFF)
+            {
+                continue;
+            }
+            const int c = side[s].c;
+            const int d = side[s].d;
+            if (!segmentsProperlyIntersect(&node[n0], &node[n1], &node[c], &node[d]))
+            {
+                continue;
+            }
+            const int a = side[s].a;
+            const int b = side[s].b;
+            if (a == OFF || b == OFF || !nodesAreOnOppositeSides(&node[a], &node[b], &node[c], &node[d]) ||
+                segmentsProperlyIntersect(&node[n0], &node[n1], &node[a], &node[b]))
+            {
+                continue;
+            }
+            swap_side(s);
+            break;
+        }
+        if (s == Ns)
+        {
+            break; /* no side left to flip */
+        }
+    }
+    return OFF;
+}
+
+/* The boundary side between the nodes n0 and n1 must be in the mesh: the mesh
+   would leak there otherwise */
+static void requireConstraintSide(int n0, int n1, int mark)
+{
+    if (recoverConstraintSide(n0, n1, mark) == OFF)
+    {
+        fprintf(stderr, "\nError: EasyMesh cannot recover the boundary side from (%f, %f) to (%f, %f): the terrain's boundary crosses itself there\n", node[n0].x,
+                node[n0].y, node[n1].x, node[n1].y);
+        exit(1);
+    }
+}
+/*-recoverConstraintSide---------------------------------------------------*/
+
 /*=========================================================================*/
 int insert_node(double x, double y, double z, int spac, int prev_n, int prev_s_mark, int mark, int next_s_mark,
                 int next_n)
@@ -301,27 +392,30 @@ int insert_node(double x, double y, double z, int spac, int prev_n, int prev_s_m
     // int   ei;
     double sx, sy;
 
-    Nn++; /* one new node */
-          // if ((Nn % 100) == 0) {
-    printf("\r%d Nodes", Nn);
-    fflush(stdout);
-    //}
-
-    if (Nn > MAX_NODES)
+    if (Nn >= MAX_NODES)
     {
-        printf("\nResize MAX_NODES... > %d\n", MAX_NODES);
+        fprintf(stderr, "\nError: EasyMesh has too many nodes, resize MAX_NODES... > %d\n", MAX_NODES);
         exit(1);
     }
 
+    /* A point outside the mesh's bounds isn't inserted, and fails (-1, not an
+       element): the bounds are checked before the node is counted, so a rejected
+       point leaves no empty node (at 0, 0, 0) in the mesh */
     if ((x < xmin) || (x > xmax) || (y < ymin) || (y > ymax))
     {
-        printf("\nDon't Insert %f %f\n", x, y);
-        return 0;
+        fprintf(stderr, "\nWarning: EasyMesh doesn't insert the point (%f, %f), outside the mesh's bounds\n", x, y);
+        return -1;
         /* 	if (x < xmin) x = xmin; */
         /* 	if (x > xmax) x = xmax; */
         /* 	if (y < ymin) y = ymin; */
         /* 	if (y > ymax) y = ymax; */
     }
+
+    Nn++; /* one new node */
+          // if ((Nn % 100) == 0) {
+    printf("\r%d Nodes", Nn);
+    fflush(stdout);
+    //}
 
     node[Nn - 1].x = x;
     node[Nn - 1].y = y;
@@ -330,6 +424,22 @@ int insert_node(double x, double y, double z, int spac, int prev_n, int prev_s_m
 
     /* find the element which contains new node */
     e = in_elem(&node[Nn - 1]);
+
+    /* No element contains it (in_elem() then returns Ne, past the elements): a
+       boundary node can't be left out, so trackgen stops (as TORCS's easymesh); a
+       new node the refinement wanted (spac ON) isn't inserted, and isn't counted */
+    if (e >= Ne)
+    {
+        if (spac != ON)
+        {
+            fprintf(stderr, "\nError: EasyMesh: no element contains node (%f, %f)\n", x, y);
+            exit(1);
+        }
+        fprintf(stderr, "\nWarning: EasyMesh: no element contains the candidate node (%f, %f): not inserted\n", x, y);
+        Nn--;
+        memset(&node[Nn], 0, sizeof(node[Nn]));
+        return -1;
+    }
 
     /* calculate the spacing function in the new node */
     if (spac == ON)
@@ -487,24 +597,41 @@ int insert_node(double x, double y, double z, int spac, int prev_n, int prev_s_m
     /*-------------------------------------------------+
     |  NEW ! Insert boundary conditions for the sides  |
     +-------------------------------------------------*/
+    bool prevFound = false, nextFound = false;
     for (s = 3; s < Ns; s++)
     {
         if (side[s].c == prev_n && side[s].d == Nn - 1)
         {
             side[s].mark = prev_s_mark;
+            prevFound = true;
         }
         if (side[s].d == prev_n && side[s].c == Nn - 1)
         {
             side[s].mark = prev_s_mark;
+            prevFound = true;
         }
         if (side[s].c == next_n && side[s].d == Nn - 1)
         {
             side[s].mark = next_s_mark;
+            nextFound = true;
         }
         if (side[s].d == next_n && side[s].c == Nn - 1)
         {
             side[s].mark = next_s_mark;
+            nextFound = true;
         }
+    }
+
+    /* a boundary side that isn't in the mesh yet (two boundaries very close) is
+       made one, so the boundary doesn't leak; where it's there already, as it
+       usually is, nothing changes */
+    if (prev_n != OFF && !prevFound)
+    {
+        requireConstraintSide(prev_n, Nn - 1, prev_s_mark);
+    }
+    if (next_n != OFF && !nextFound)
+    {
+        requireConstraintSide(Nn - 1, next_n, next_s_mark);
     }
 
     return e;
@@ -1024,6 +1151,12 @@ int classify(void)
 |  This function is very important.                  |
 |  It determines the position of the inserted node.  |
 +---------------------------------------------------*/
+/* Says why new_node() put no node: the mesh then stops being refined (generate_mesh()) */
+static void skipCandidate(const char *reason)
+{
+    fprintf(stderr, "\nWarning: EasyMesh skipped a candidate node (%s): the terrain is refined no further\n", reason);
+}
+
 void new_node(int ugly)
 {
     assert(ugly != OFF);
@@ -1092,7 +1225,33 @@ void new_node(int ugly)
 
     rhoM = 0.577 * 0.5 * (node[side[s].c].F + node[side[s].d].F);
 
+    /* A candidate whose maths isn't real numbers is skipped: a NaN coordinate would
+       get past insert_node()'s bounds check (comparisons with NaN are false) */
+    if (!std::isfinite(xM) || !std::isfinite(yM) || !std::isfinite(zM) || !std::isfinite(Ca.x) ||
+        !std::isfinite(Ca.y) || !std::isfinite(p) || !std::isfinite(q) || !std::isfinite(rhoM))
+    {
+        skipCandidate("non-finite geometry");
+        return;
+    }
+    /* and so is one with no side to put it by, or no distance to the circumcenter
+       to put it along (q divides below) */
+    if (p <= GEOMETRY_EPSILON)
+    {
+        skipCandidate("side too short");
+        return;
+    }
+    if (q <= GEOMETRY_EPSILON)
+    {
+        skipCandidate("circumcenter on the side");
+        return;
+    }
+
     rho_M = min(max(rhoM, p), 0.5 * (p * p + q * q) / q);
+    if (!std::isfinite(rho_M))
+    {
+        skipCandidate("non-finite radius");
+        return;
+    }
 
     if (rho_M < p)
     {
@@ -1100,7 +1259,18 @@ void new_node(int ugly)
     }
     else
     {
-        d = rho_M + sqrt(rho_M * rho_M - p * p);
+        const double radicand = rho_M * rho_M - p * p;
+        if (!std::isfinite(radicand) || radicand < 0.0)
+        {
+            skipCandidate("no distance");
+            return;
+        }
+        d = rho_M + sqrt(radicand);
+    }
+    if (!std::isfinite(d))
+    {
+        skipCandidate("non-finite distance");
+        return;
     }
 
     /*---------------------------------------------------------------------+
@@ -1110,9 +1280,23 @@ void new_node(int ugly)
     |  inside the domain                                                   |
     +---------------------------------------------------------------------*/
 
-    if (area(&node[side[s].c], &node[side[s].d], &Ca) * area(&node[side[s].c], &node[side[s].d], &node[n]) > 0.0)
+    const double areaProduct =
+        area(&node[side[s].c], &node[side[s].d], &Ca) * area(&node[side[s].c], &node[side[s].d], &node[n]);
+    if (!std::isfinite(areaProduct))
     {
-        insert_node(xM + d * qx / q, yM + d * qy / q, zM, ON, OFF, 0, 0, 0, OFF);
+        skipCandidate("non-finite area");
+        return;
+    }
+    if (areaProduct > 0.0)
+    {
+        const double x = xM + d * qx / q;
+        const double y = yM + d * qy / q;
+        if (!std::isfinite(x) || !std::isfinite(y))
+        {
+            skipCandidate("non-finite position");
+            return;
+        }
+        insert_node(x, y, zM, ON, OFF, 0, 0, 0, OFF);
     }
 }
 /*-new_node----------------------------------------------------------------*/
@@ -1161,8 +1345,13 @@ void materials()
     {
         if (point[c].inserted == 0)
         {
-            elem[in_elem(&point[c])].material = point[c].mark;
-            mater = ON;
+            /* a material point that no element contains marks none (in_elem() returns Ne) */
+            const int e = in_elem(&point[c]);
+            if (e < Ne)
+            {
+                elem[e].material = point[c].mark;
+                mater = ON;
+            }
         }
     }
 
@@ -1850,9 +2039,37 @@ static void insert_elem_in_group(struct ele *el, struct nod *nods)
     surf.refs[2].coords[0][0] = nods[el->k].x / TexSize;
     surf.refs[2].coords[0][1] = nods[el->k].y / TexSize;
 
+    const size_t vertexCount = curGrp.vertices.size();
     surf.refs[0].index = insert_node_in_group(&(nods[el->i]), curGrp);
     surf.refs[1].index = insert_node_in_group(&(nods[el->j]), curGrp);
     surf.refs[2].index = insert_node_in_group(&(nods[el->k]), curGrp);
+
+    /* A triangle two of whose corners are the same vertex (nodes at the same
+       place), or with the same three vertices as one already written, isn't
+       written (as TORCS's trackgen), nor the vertices only it added */
+    const int a = surf.refs[0].index, b = surf.refs[1].index, c = surf.refs[2].index;
+    bool keep = a != b && a != c && b != c;
+    for (const Ac3d::Surface &other : curGrp.surfaces)
+    {
+        if (!keep)
+        {
+            break;
+        }
+        if (other.refs.size() != 3)
+        {
+            continue;
+        }
+        const int oa = other.refs[0].index, ob = other.refs[1].index, oc = other.refs[2].index;
+        if ((a == oa || a == ob || a == oc) && (b == oa || b == ob || b == oc) && (c == oa || c == ob || c == oc))
+        {
+            keep = false;
+        }
+    }
+    if (!keep)
+    {
+        curGrp.vertices.erase(curGrp.vertices.begin() + vertexCount, curGrp.vertices.end());
+        return;
+    }
 
     /* insert the surface */
     curGrp.surfaces.push_back(surf);
@@ -1871,7 +2088,7 @@ static void groups(void)
     r_side = (struct sid *)calloc(Ns, sizeof(struct sid));
     if (r_side == nullptr)
     {
-        fprintf(stderr, "Sorry, cannot allocate enough memory !\n");
+        fprintf(stderr, "Error: EasyMesh cannot allocate enough memory\n");
         return;
     }
 
@@ -1957,6 +2174,31 @@ static void groups(void)
                 r_side[side[s].new_numb].eb = OFF;
             }
         }
+    }
+
+    if (r_Nn > 0 && GroupSize > 0.0f)
+    {
+        double xminMesh = r_node[0].x;
+        double xmaxMesh = r_node[0].x;
+        double yminMesh = r_node[0].y;
+        double ymaxMesh = r_node[0].y;
+
+        for (n = 1; n < r_Nn; n++)
+        {
+            xminMesh = xminMesh < r_node[n].x ? xminMesh : r_node[n].x;
+            xmaxMesh = xmaxMesh > r_node[n].x ? xmaxMesh : r_node[n].x;
+            yminMesh = yminMesh < r_node[n].y ? yminMesh : r_node[n].y;
+            ymaxMesh = ymaxMesh > r_node[n].y ? ymaxMesh : r_node[n].y;
+        }
+
+        XGroupOffset = static_cast<float>(std::floor(xminMesh / GroupSize) * GroupSize);
+        YGroupOffset = static_cast<float>(std::floor(yminMesh / GroupSize) * GroupSize);
+
+        const int xGroupNb = static_cast<int>(std::floor((xmaxMesh - XGroupOffset) / GroupSize)) + 1;
+        const int yGroupNb = static_cast<int>(std::floor((ymaxMesh - YGroupOffset) / GroupSize)) + 1;
+        XGroupNb = xGroupNb;
+
+        Groups.resize(static_cast<size_t>(xGroupNb) * static_cast<size_t>(yGroupNb));
     }
 
     for (e = 0; e < r_Ne; e++)
@@ -2076,21 +2318,49 @@ void addSegment(int n0, int n1, int mark)
     Fl++;
 }
 
+/** Make sure the boundary point array (point) can hold at least minimumCapacity
+    points: it grows by points, at least doubling, and only the new entries are
+    cleared.
+    @param	capacity	the number of points point can hold, updated
+    @param	minimumCapacity	the number of points it must hold
+    @return	None.
+*/
+static void reserveBoundaryPoints(int &capacity, int minimumCapacity)
+{
+    if (minimumCapacity <= capacity)
+    {
+        return;
+    }
+    int newCapacity = capacity * 2;
+    if (newCapacity < 1)
+    {
+        newCapacity = 1;
+    }
+    if (newCapacity < minimumCapacity)
+    {
+        newCapacity = minimumCapacity;
+    }
+    struct nod *resized = (struct nod *)realloc(point, newCapacity * sizeof(struct nod));
+    if (resized == nullptr)
+    {
+        fprintf(stderr, "\nError: EasyMesh is out of memory for %d boundary points\n", newCapacity);
+        exit(1);
+    }
+    point = resized;
+    memset(&point[capacity], 0, (newCapacity - capacity) * sizeof(struct nod));
+    capacity = newCapacity;
+}
+
 #define ADD_POINT(_x, _y, _z, _F, _mark)                    \
     do                                                      \
     {                                                       \
+        reserveBoundaryPoints(maxVert, nbvert + 1);         \
         point[nbvert].x = _x;                               \
         point[nbvert].y = _y;                               \
         point[nbvert].z = _z;                               \
         point[nbvert].F = _F;                               \
         point[nbvert].mark = _mark;                         \
         nbvert++;                                           \
-        if (nbvert == maxVert)                              \
-        {                                                   \
-            maxVert *= 2;                                   \
-            point = (struct nod *)realloc(point, maxVert);  \
-            memset(&point[nbvert], 0, maxVert / 2);         \
-        }                                                   \
     } while (0)
 
 /** Generate the terrain mesh.
@@ -2146,9 +2416,13 @@ static void GenerateMesh(tTrack *Track, bool rightside, bool reverse, bool exter
 
     printf("Relief: %d vtx, %d seg\n", nb_relief_vtx, nb_relief_seg);
 
-    /* Estimation of the number of points */
-    maxVert = ((int)(Track->length) + nb_relief_vtx) * sizeof(struct nod);
-    point = (struct nod *)calloc(1, maxVert);
+    /* Estimation of the number of points (maxVert counts points, not bytes) */
+    maxVert = (int)(Track->length) + nb_relief_vtx;
+    if (maxVert < 1)
+    {
+        maxVert = 1;
+    }
+    point = (struct nod *)calloc(maxVert, sizeof(struct nod));
 
     if (rightside)
     {
@@ -2361,6 +2635,9 @@ static void GenerateMesh(tTrack *Track, bool rightside, bool reverse, bool exter
     }
 
     Nc = nbvert;
+    /* room for the relief's points, which GenRelief() adds after the boundary's
+       (addPoint), as the reversed array below has */
+    reserveBoundaryPoints(maxVert, Nc + 1 + nb_relief_vtx);
     segment = (struct seg *)calloc(Nc + 1 + nb_relief_seg, sizeof(struct seg));
     segment[Nc].n0 = -1;
     segment[Nc].n1 = -1;

@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<java version="25.0.4.1" class="java.beans.XMLDecoder">
+ <object class="utils.Properties" id="Properties0">
+  <void property="currentA">
+   <double>6.283185349591059</double>
+  </void>
+  <void property="currentX">
+   <double>4.8838753265112445E-5</double>
+  </void>
+  <void property="currentY">
+   <double>-3.791363085394532E-5</double>
+  </void>
+  <void property="curveNameCount">
+   <int>468</int>
+  </void>
+  <void property="elevationSource">
+   <string>USGS 3DEP, 1 to 10 m (United States)</string>
+  </void>
+  <void property="image">
+   <string>background.jpg</string>
+  </void>
+  <void property="imageScale">
+   <double>0.6</double>
+  </void>
+  <void property="imgOffset">
+   <void property="x">
+    <double>-259.9166285898181</double>
+   </void>
+   <void property="y">
+    <double>1685.2990099930992</double>
+   </void>
+  </void>
+  <void property="path">
+   <string>C:\Users\Bob\cars-sports-racing\data\tracks\development\cota</string>
+  </void>
+  <void property="straightNameCount">
+   <int>123</int>
+  </void>
+  <void property="viewCenterX">
+   <double>386.4989071080721</double>
+  </void>
+  <void property="viewCenterY">
+   <double>774.4603458816038</double>
+  </void>
+  <void property="viewZoom">
+   <double>0.47469610937340273</double>
+  </void>
+ </object>
+</java>

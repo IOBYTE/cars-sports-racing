@@ -139,6 +139,13 @@ SimCarConfig(tCar *car)
         GfLogDebug("SimuV5 feature LIMITED GROUND EFFECT on\n");
     }
 
+    enabling = GfParmGetStr(hdle, SECT_FEATURES, PRM_DYNCAMBER, VAL_NO);
+    if (strcmp(enabling, VAL_YES) == 0)
+    {
+        car->features = car->features | FEAT_DYNCAMBER;
+        GfLogDebug("SimuV5 feature DYNAMIC CAMBER on\n");
+    }
+
     /* continue with car parameters */
     setupGcfr->desired_value = setupGcfr->min = setupGcfr->max = 0.5;
     GfParmGetNumWithLimits(hdle, SECT_CAR, PRM_FRWEIGHTREP, (char*)NULL, &(setupGcfr->desired_value), &(setupGcfr->min), &(setupGcfr->max));

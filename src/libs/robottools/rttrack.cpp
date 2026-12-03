@@ -54,6 +54,17 @@ tdble RtTrackGetWidth(tTrackSeg *seg, tdble toStart)
     return fabs(seg->startWidth + toStart * seg->Kyl);
 }
 
+/* The width of seg at toStart for finding where a point is across the track: the
+   main track's width there (it changes along a segment of a variable-width track,
+   version 4), and a border's or side's width (the narrowest) as before. */
+static tdble widthAcross(tTrackSeg *seg, tdble toStart)
+{
+    if (seg->type2 == TR_MAIN)
+        return RtTrackGetWidth(seg, toStart);
+
+    return seg->width;
+}
+
 /** Get the height of a border (curb or wall) at a distance from its start
     @ingroup	tracktools
     @param	seg	Border segment
@@ -95,28 +106,57 @@ void RtTrackLocal2Global(tTrkLocPos *p, tdble *X, tdble *Y, int flag)
     tdble tr;
 
     tTrackSeg *seg = p->seg;
+
+    // A border or side: from its right edge, which TR_TORIGHT places where it is
+    // along the segment, with its width there. Its edges can drift and its width
+    // can change (tapered borders and sides, variable track width), and its radii
+    // on a curve are its inner edge's and its widest extent's, not its edges'.
+    if ((flag == TR_TOLEFT || flag == TR_TOMIDDLE) &&
+        (seg->type2 == TR_LSIDE || seg->type2 == TR_RSIDE || seg->type2 == TR_LBORDER || seg->type2 == TR_RBORDER))
+    {
+        tTrkLocPos q = *p;
+        const tdble width = RtTrackGetWidth(seg, p->toStart);
+
+        q.toRight = flag == TR_TOLEFT ? width - p->toLeft : p->toMiddle + width / 2.0f;
+        RtTrackLocal2Global(&q, X, Y, TR_TORIGHT);
+        return;
+    }
+
     switch (flag)
     {
     case TR_TOMIDDLE:
         switch (seg->type)
         {
+        // The middle is halfway between the edges where the point is. On the main
+        // track of a variable-width track (version 4) the width changes along the
+        // segment and the right edge drifts by Kyi, and the halves can differ, so
+        // the middle isn't the center line the curve's radius is for.
         case TR_STR:
             /* Jussi Pajala: must be divided by two to get middle of the track ! */
-            tr = p->toMiddle + seg->startWidth / 2.0f;
+            if (seg->type2 == TR_MAIN)
+                tr = p->toMiddle + RtTrackGetWidth(seg, p->toStart) / 2.0f + seg->Kyi * p->toStart;
+            else
+                tr = p->toMiddle + seg->startWidth / 2.0f;
             *X = seg->vertex[TR_SR].x + p->toStart * seg->cos - tr * seg->sin;
             *Y = seg->vertex[TR_SR].y + p->toStart * seg->sin + tr * seg->cos;
             break;
 
         case TR_LFT:
             a = seg->angle[TR_ZS] + p->toStart;
-            r = seg->radius - p->toMiddle;
+            if (seg->type2 == TR_MAIN)
+                r = seg->radiusr - seg->Kyi * p->toStart - RtTrackGetWidth(seg, p->toStart) / 2.0f - p->toMiddle;
+            else
+                r = seg->radius - p->toMiddle;
             *X = seg->center.x + r * sin(a);
             *Y = seg->center.y - r * cos(a);
             break;
 
         case TR_RGT:
             a = seg->angle[TR_ZS] - p->toStart;
-            r = seg->radius + p->toMiddle;
+            if (seg->type2 == TR_MAIN)
+                r = seg->radiusr + seg->Kyi * p->toStart + RtTrackGetWidth(seg, p->toStart) / 2.0f + p->toMiddle;
+            else
+                r = seg->radius + p->toMiddle;
             *X = seg->center.x - r * sin(a);
             *Y = seg->center.y + r * cos(a);
             break;
@@ -196,15 +236,22 @@ void RtTrackLocal2Global(tTrkLocPos *p, tdble *X, tdble *Y, int flag)
     case TR_TOLEFT:
         switch (seg->type)
         {
+        // On the main track the left edge drifts by Kyl + Kyi (variable track
+        // width, version 4; 0 otherwise): its width changes and its right edge drifts.
         case TR_STR:
             tr = seg->startWidth + seg->Kyl * p->toStart - p->toLeft;
+            if (seg->type2 == TR_MAIN)
+                tr += seg->Kyi * p->toStart;
             *X = seg->vertex[TR_SR].x + p->toStart * seg->cos - tr * seg->sin;
             *Y = seg->vertex[TR_SR].y + p->toStart * seg->sin + tr * seg->cos;
             break;
 
         case TR_LFT:
             a = seg->angle[TR_ZS] + p->toStart;
-            r = seg->radiusl + p->toLeft;
+            if (seg->type2 == TR_MAIN)
+                r = seg->radiusl - (seg->Kyl + seg->Kyi) * p->toStart + p->toLeft;
+            else
+                r = seg->radiusl + p->toLeft;
             *X = seg->center.x + r * sin(a);
             *Y = seg->center.y - r * cos(a);
             break;
@@ -212,6 +259,8 @@ void RtTrackLocal2Global(tTrkLocPos *p, tdble *X, tdble *Y, int flag)
         case TR_RGT:
             a = seg->angle[TR_ZS] - p->toStart;
             r = seg->radiusr + seg->startWidth + seg->Kyl * p->toStart - p->toLeft;
+            if (seg->type2 == TR_MAIN)
+                r += seg->Kyi * p->toStart;
             *X = seg->center.x - r * sin(a);
             *Y = seg->center.y + r * cos(a);
             break;
@@ -337,10 +386,16 @@ void RtTrackGlobal2Local(tTrackSeg *segment, tdble X, tdble Y, tTrkLocPos *p, in
         }
     }
 
-    /* The track is of constant width */
-    /* This is subject to change */
-    p->toMiddle = p->toRight - seg->width / 2.0f;
-    p->toLeft = seg->width - p->toRight;
+    /* The main track's width can change along a segment (variable track width,
+       version 4): its right edge drifts by Kyi, and toRight is from where it is.
+       The middle is halfway between the edges there. */
+    if (seg->type2 == TR_MAIN)
+    {
+        p->toRight -= seg->Kyi * p->toStart;
+    }
+    const tdble mainWidth = widthAcross(seg, p->toStart);
+    p->toMiddle = p->toRight - mainWidth / 2.0f;
+    p->toLeft = mainWidth - p->toRight;
 
     /* Consider all the track with the sides */
     /* Stay on main segment */
@@ -377,8 +432,8 @@ void RtTrackGlobal2Local(tTrackSeg *segment, tdble X, tdble Y, tTrkLocPos *p, in
             p->seg = sseg;
             curWidth = RtTrackGetWidth(sseg, p->toStart);
             p->toRight += curWidth;
-            p->toLeft -= seg->width;
-            p->toMiddle += (seg->width + curWidth) / 2.0f;
+            p->toLeft -= mainWidth;
+            p->toMiddle += (mainWidth + curWidth) / 2.0f;
             if ((p->toRight < 0) && (sseg->rside != NULL))
             {
                 p->toLeft -= curWidth;
@@ -396,8 +451,8 @@ void RtTrackGlobal2Local(tTrackSeg *segment, tdble X, tdble Y, tTrkLocPos *p, in
             sseg = seg->lside;
             p->seg = sseg;
             curWidth = RtTrackGetWidth(sseg, p->toStart);
-            p->toRight += -seg->width;
-            p->toMiddle -= (seg->width + curWidth) / 2.0f;
+            p->toRight += -mainWidth;
+            p->toMiddle -= (mainWidth + curWidth) / 2.0f;
             p->toLeft += curWidth;
             if ((p->toLeft < 0) && (sseg->lside != NULL))
             {
@@ -447,6 +502,121 @@ static tdble curbRipple(const tTrackSeg *seg, tdble lg)
     @param	p	Local position
     @return	Height in meters
  */
+/* The segment (main, border or side) a Local position lies on, and how far it is
+   from that segment's right edge (tr), as RtTrackHeightL() finds them */
+static tTrackSeg *segAcross(tTrkLocPos *p, tdble *trOut)
+{
+    tdble tr = p->toRight;
+    tTrackSeg *seg = p->seg;
+    if ((tr < 0) && (seg->rside != NULL))
+    {
+        seg = seg->rside;
+        tr += RtTrackGetWidth(seg, p->toStart);
+
+        if ((tr < 0) && (seg->rside != NULL))
+        {
+            seg = seg->rside;
+            tr += RtTrackGetWidth(seg, p->toStart);
+        }
+    }
+    else if ((tr > widthAcross(seg, p->toStart)) && (seg->lside != NULL))
+    {
+        tr -= widthAcross(seg, p->toStart);
+        seg = seg->lside;
+        if ((tr > RtTrackGetWidth(seg, p->toStart)) && (seg->lside != NULL))
+        {
+            tr -= RtTrackGetWidth(seg, p->toStart);
+            seg = seg->lside;
+        }
+    }
+    *trOut = tr;
+    return seg;
+}
+
+/* A curb inside a plan border (experimental, TRK_ATT_CURBSWIDTH), at its inner
+   edge next to the road, toStart along the border seg: whether the point tr from
+   the border's right edge is on it, and where it is across the border (trRoad at
+   the road's edge, trOuter at its outer edge), its width and its height there */
+static bool runoffCurbAt(const tTrackSeg *seg, tdble toStart, tdble tr, tdble *trRoad, tdble *trOuter, tdble *h)
+{
+    if (seg->style != TR_PLAN || seg->curbSurface == NULL || (seg->curbStartWidth <= 0 && seg->curbEndWidth <= 0))
+        return false;
+    if (seg->type2 != TR_RBORDER && seg->type2 != TR_LBORDER)
+        return false;
+
+    const tdble end = seg->type == TR_STR ? seg->length : seg->arc;
+    const tdble t = end > 0 ? toStart / end : 0;
+    const tdble w = RtTrackGetWidth((tTrackSeg *)seg, toStart);
+    const tdble cw = MIN(w, seg->curbStartWidth + (seg->curbEndWidth - seg->curbStartWidth) * t);
+    if (cw < 0.001f)
+        return false;
+
+    // the road is at the border's left edge on the right side, at its right edge
+    // on the left side
+    const bool right = seg->type2 == TR_RBORDER;
+    *trRoad = right ? w : 0;
+    *trOuter = right ? w - cw : cw;
+    *h = seg->curbStartHeight + (seg->curbEndHeight - seg->curbStartHeight) * t;
+    return tr >= MIN(*trRoad, *trOuter) && tr <= MAX(*trRoad, *trOuter);
+}
+
+/* How far a point toStart along a border is from the starting line, along the
+   middle of the track: from its main segment, so it carries on from one border
+   step to the next (each step's own toStart starts again at 0) */
+static tdble alongTrack(const tTrackSeg *seg, tdble toStart)
+{
+    const tTrackSeg *m = seg->type2 == TR_RBORDER ? seg->lside : seg->rside;
+    if (m == NULL || m->type2 != TR_MAIN)
+        return seg->type == TR_STR ? toStart : toStart * seg->radius;
+    return m->lgfromstart + (m->type == TR_STR ? toStart : toStart * m->radius);
+}
+
+/* How high a curb inside a plan border lifts the border tr from its right edge,
+   toStart along it: its top rises in a straight line from the road's edge to its
+   height at its outer edge, where it drops to the run-off, as trackgen builds it,
+   and its surface's roughness ripples along it, continuously from one step to the
+   next. 0 off the curb, and on a border without one. */
+static tdble runoffCurbHeight(const tTrackSeg *seg, tdble toStart, tdble tr)
+{
+    tdble trRoad, trOuter, h;
+    if (!runoffCurbAt(seg, toStart, tr, &trRoad, &trOuter, &h))
+        return 0;
+
+    const tdble frac = fabs(tr - trRoad) / fabs(trOuter - trRoad);
+    const tTrackSurface *s = seg->curbSurface;
+    return frac * (h + s->kRoughness * sin(s->kRoughWaveLen * alongTrack(seg, toStart)));
+}
+
+/** Returns how high a curb inside a plan border (experimental) lifts the track at
+    the Local position p, which RtTrackHeightL() includes: 0 off such a curb.
+    trackgen builds the run-off under it without it.
+    @ingroup	tracktools
+    @param	p	Local position
+    @return	Height in meters
+ */
+tdble RtTrackRunoffCurbHeightL(tTrkLocPos *p)
+{
+    tdble tr;
+    tTrackSeg *seg = segAcross(p, &tr);
+    return runoffCurbHeight(seg, p->toStart, tr);
+}
+
+/** Returns the segment whose surface is under the Local position p: the segment
+    it lies on, or, on a curb inside a plan border (experimental), the border as
+    the curb is (the same segment with the curb's surface, see curbSeg).
+    @ingroup	tracktools
+    @param	p	Local position
+    @return	Segment
+ */
+tTrackSeg *RtTrackSurfaceSegL(tTrkLocPos *p)
+{
+    tdble tr, trRoad, trOuter, h;
+    tTrackSeg *seg = segAcross(p, &tr);
+    if (seg->curbSeg != NULL && runoffCurbAt(seg, p->toStart, tr, &trRoad, &trOuter, &h))
+        return seg->curbSeg;
+    return seg;
+}
+
 tdble RtTrackHeightL(tTrkLocPos *p)
 {
     tdble lg;
@@ -466,9 +636,9 @@ tdble RtTrackHeightL(tTrkLocPos *p)
             tr += RtTrackGetWidth(seg, p->toStart);
         }
     }
-    else if ((tr > seg->width) && (seg->lside != NULL))
+    else if ((tr > widthAcross(seg, p->toStart)) && (seg->lside != NULL))
     {
-        tr -= seg->width;
+        tr -= widthAcross(seg, p->toStart);
         seg = seg->lside;
         if ((tr > RtTrackGetWidth(seg, p->toStart)) && (seg->lside != NULL))
         {
@@ -525,6 +695,12 @@ tdble RtTrackHeightL(tTrkLocPos *p)
                seg->surface->kRoughness * curbRipple(seg, lg) * tr / w;
     }
 
+    // a curb inside a plan border (experimental): the run-off's plane, lifted by
+    // the curb, which has its own roughness instead of the run-off's
+    const tdble curb = runoffCurbHeight(seg, p->toStart, tr);
+    if (curb != 0)
+        return seg->vertex[TR_SR].z + p->toStart * seg->Kzl + tr * tan(seg->angle[TR_XS] + p->toStart * seg->Kzw) + curb;
+
     return seg->vertex[TR_SR].z + p->toStart * seg->Kzl + tr * tan(seg->angle[TR_XS] + p->toStart * seg->Kzw) +
            seg->surface->kRoughness * sin(seg->surface->kRoughWaveLen * tr) * sin(seg->surface->kRoughWaveLen * lg);
 }
@@ -545,9 +721,9 @@ tTrackSeg *RtTrackGetSeg(tTrkLocPos *p)
             tr += RtTrackGetWidth(seg, p->toStart);
         }
     }
-    else if ((tr > seg->width) && (seg->lside != NULL))
+    else if ((tr > widthAcross(seg, p->toStart)) && (seg->lside != NULL))
     {
-        tr -= seg->width;
+        tr -= widthAcross(seg, p->toStart);
         seg = seg->lside;
         if ((tr > RtTrackGetWidth(seg, p->toStart)) && (seg->lside != NULL))
         {
@@ -707,9 +883,38 @@ void RtTrackSurfaceNormalL(tTrkLocPos *p, t3Dd *norm)
     RtTrackLocal2Global(&p1, &py1.x, &py1.y, TR_TORIGHT);
     py1.z = RtTrackHeightL(&p1);
 
-    p1.toRight = p1.seg->width;
+    p1.toRight = widthAcross(p1.seg, p1.toStart);
     RtTrackLocal2Global(&p1, &py2.x, &py2.y, TR_TORIGHT);
     py2.z = RtTrackHeightL(&p1);
+
+    // a plan border with a curb inside it (experimental): the four points above
+    // are on the run-off's plane, not lifted by the curb where one of them falls
+    // on it (its width changes along the border), and on the curb the slope across
+    // is its top's, from its right edge to its left edge, so the car feels it
+    if (p->seg->curbSurface != NULL && p->seg->style == TR_PLAN)
+    {
+        p1.toStart = 0;
+        p1.toRight = p->toRight;
+        px1.z -= RtTrackRunoffCurbHeightL(&p1);
+        p1.toStart = p->seg->type == TR_STR ? p->seg->length : p->seg->arc;
+        px2.z -= RtTrackRunoffCurbHeightL(&p1);
+        p1.toStart = p->toStart;
+        p1.toRight = 0;
+        py1.z -= RtTrackRunoffCurbHeightL(&p1);
+        p1.toRight = widthAcross(p1.seg, p1.toStart);
+        py2.z -= RtTrackRunoffCurbHeightL(&p1);
+
+        tdble tr, trRoad, trOuter, h;
+        if (segAcross(p, &tr) == p->seg && runoffCurbAt(p->seg, p->toStart, tr, &trRoad, &trOuter, &h))
+        {
+            p1.toRight = MIN(trRoad, trOuter);
+            RtTrackLocal2Global(&p1, &py1.x, &py1.y, TR_TORIGHT);
+            py1.z = RtTrackHeightL(&p1) - RtTrackRunoffCurbHeightL(&p1) + (p1.toRight == trOuter ? h : 0);
+            p1.toRight = MAX(trRoad, trOuter);
+            RtTrackLocal2Global(&p1, &py2.x, &py2.y, TR_TORIGHT);
+            py2.z = RtTrackHeightL(&p1) - RtTrackRunoffCurbHeightL(&p1) + (p1.toRight == trOuter ? h : 0);
+        }
+    }
 
     v1.x = px2.x - px1.x;
     v1.y = px2.y - px1.y;
