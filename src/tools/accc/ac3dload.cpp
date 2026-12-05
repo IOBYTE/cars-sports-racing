@@ -2747,27 +2747,20 @@ void stripifyOb(FILE * ofile, ob_t * object, bool writeit)
     }
 
     fclose(stripeout);
+    /* stripe reads temp.obj and writes the strips to temp.objf; its messages go
+       nowhere */
 #ifdef WIN32
-    sprintf(command, "stripe.exe %s >shudup", filename);
-    system(command);
-    sprintf(command, "erase shudup");
-    system(command);
-    strcat(filename, "f");
-    stripein = fopen(filename,"r");
+    sprintf(command, "stripe.exe %s >NUL", filename);
 #else
     sprintf(command, "stripe %s >/dev/null", filename);
-
-    if (system(command) < 0)
-        printf("Calling stripe failed");
-
-    sprintf(command, "rm %s", filename);
-
-    if (system(command) < 0)
-        printf("Calling stripe failed");
-
-    strcat(filename, "f");
-    stripein = fopen("temp.objf", "r");
 #endif
+    if (system(command) < 0)
+        printf("Calling stripe failed");
+
+    /* temp.obj is done with; temp.objf is deleted once it's read (below) */
+    remove(filename);
+    strcat(filename, "f");
+    stripein = fopen(filename, "r");
 
     /* Count the number of strip points and initialize PolyList */
     NumStrips = 0;
@@ -2868,6 +2861,7 @@ void stripifyOb(FILE * ofile, ob_t * object, bool writeit)
     }
 
     fclose(stripein);
+    remove(filename);
 
     std::vector<tcoord_t> stripvertexarray(object->numvertice * 10);
     k = 0;

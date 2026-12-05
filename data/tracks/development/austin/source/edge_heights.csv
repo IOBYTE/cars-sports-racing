@@ -1,4 +1,4 @@
-# cota: center line and widths from OpenStreetMap (its data as of 2026-12-03T19:06:26Z); edge heights from USGS 3DEP (public domain), sampled 0.5 m inside each edge
+# austin: center line and widths from OpenStreetMap (its data as of 2026-12-04T22:22:36Z); edge heights from USGS 3DEP (public domain), sampled 0.5 m inside each edge
 # Start: 30.1352553, -97.6336961 at x 119.7473, y -4.1876; heading 7.40 deg from north; x axis 90.000 deg from north
 right_bound_x,right_bound_y,right_bound_z,left_bound_x,left_bound_y,left_bound_z
 126.1478,-5.0209,162.813,112.8341,-3.2874,162.522

@@ -1,17 +1,23 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <java version="25.0.4.1" class="java.beans.XMLDecoder">
  <object class="utils.Properties" id="Properties0">
+  <void property="barrierBuildings">
+   <boolean>true</boolean>
+  </void>
+  <void property="barrierDistance">
+   <double>150.0</double>
+  </void>
   <void property="currentA">
-   <double>6.283185349591059</double>
+   <double>6.283185307179602</double>
   </void>
   <void property="currentX">
-   <double>4.8838753265112445E-5</double>
+   <double>1.1246559239452836E-11</double>
   </void>
   <void property="currentY">
-   <double>-3.791363085394532E-5</double>
+   <double>-7.955965866757965E-12</double>
   </void>
   <void property="curveNameCount">
-   <int>468</int>
+   <int>488</int>
   </void>
   <void property="elevationSource">
    <string>USGS 3DEP, 1 to 10 m (United States)</string>
@@ -19,31 +25,37 @@
   <void property="image">
    <string>background.jpg</string>
   </void>
+  <void property="imageLocked">
+   <boolean>true</boolean>
+  </void>
   <void property="imageScale">
    <double>0.6</double>
   </void>
   <void property="imgOffset">
    <void property="x">
-    <double>-259.9166285898181</double>
+    <double>-309.9166285898158</double>
    </void>
    <void property="y">
-    <double>1685.2990099930992</double>
+    <double>1735.2990099930992</double>
    </void>
   </void>
   <void property="path">
-   <string>C:\Users\Bob\cars-sports-racing\data\tracks\development\cota</string>
+   <string>C:\Users\Bob\cars-sports-racing\data\tracks\development\austin</string>
   </void>
   <void property="straightNameCount">
-   <int>123</int>
+   <int>149</int>
+  </void>
+  <void property="view3D">
+   <string>-0.97080 0.62000 2341.550 391.340 793.063 170.281 0 50.00</string>
   </void>
   <void property="viewCenterX">
-   <double>386.4989071080721</double>
+   <double>374.2787228215052</double>
   </void>
   <void property="viewCenterY">
-   <double>774.4603458816038</double>
+   <double>782.0297301894926</double>
   </void>
   <void property="viewZoom">
-   <double>0.47469610937340273</double>
+   <double>0.39558009114450227</double>
   </void>
  </object>
 </java>

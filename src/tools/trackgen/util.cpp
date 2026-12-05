@@ -92,8 +92,8 @@ GetFilename(const char *filename, const char *filepaths, char *buf, size_t size)
 
     if (!found)
     {
-        printf("File %s not found\n", filename);
-        printf("File Path was %s\n", filepaths);
+        /* on stderr, so it shows with -q|--quiet (and in the track editor) */
+        fprintf(stderr, "Warning: trackgen can't find the file %s (looked in %s)\n", filename, filepaths);
     }
 
     return found;

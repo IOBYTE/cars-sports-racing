@@ -272,7 +272,8 @@ AddObject(tTrack *track, void *TrackHandle, Ac3d &TrackRoot, Ac3d &Root, unsigne
                 z = TrackRoot.getTerrainHeight(x, y);
                 if (z == -1000000.0f)
                 {
-                    printf("WARNING: failed to find elevation for object %s: x: %g y: %g z: %g (track x: %g track y: %g)\n",
+                    /* on stderr, so it shows with -q|--quiet (and in the track editor) */
+                    fprintf(stderr, "Warning: trackgen failed to find elevation for object %s: x: %g y: %g z: %g (track x: %g track y: %g)\n",
                         curObj.fileName.c_str(), x, y, z, x - trackOffsetX, y - trackOffsetY);
                     return;
                 }

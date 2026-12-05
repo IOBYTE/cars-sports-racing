@@ -61,6 +61,9 @@
 #include "util.h"
 
 
+/* -q|--quiet (see trackgen.h) */
+bool TrackgenQuiet = false;
+
 class Application : public GfApplication
 {
     //! Command line options.
@@ -136,12 +139,13 @@ void Application::initialize(bool bLoggingEnabled, int argc, char **argv)
     registerOption("i", "inpath", /* bHasValue = */ true);
     registerOption("o", "outpath", /* bHasValue = */ true);
     registerOption("m", "materials", /* bHasValue = */ false);
+    registerOption("q", "quiet", /* bHasValue = */ false);
 
     // Help on specific options.
     addOptionsHelpSyntaxLine("-c|--category <cat> -n|--name <name> [-b|bump] [-r|--raceline] [-B|--noborder] [-nb|--nobridge] [-m|--materials]");
     addOptionsHelpSyntaxLine("[-a|--all] [-z|--calc] [-s|split] [-S|splitall]");
     addOptionsHelpSyntaxLine("[-E|--saveelev <#ef> [-H|height4 <#hs>]] [-dt|--dumptrack]");
-    addOptionsHelpSyntaxLine("[-i xml_path] [-o ac_path]");
+    addOptionsHelpSyntaxLine("[-i xml_path] [-o ac_path] [-q|--quiet]");
 
     addOptionsHelpExplainLine("<cat>    : track category (road, speedway, dirt...)");
     addOptionsHelpExplainLine("<name>   : track name");
@@ -162,6 +166,7 @@ void Application::initialize(bool bLoggingEnabled, int argc, char **argv)
     addOptionsHelpExplainLine("<#hs> : nb of height steps for 4th elevation file [30]");
     addOptionsHelpExplainLine("materials : mulitple materials");
     addOptionsHelpExplainLine("dumptrack : dump track segments to file name.dump");
+    addOptionsHelpExplainLine("quiet    : no progress or reports, only errors and warnings");
 }
 
 // Parse the command line options.
@@ -221,7 +226,7 @@ bool Application::parseOptions()
         {
             TrackCategory = itOpt->strValue;
         }
-        else if (itOpt->strLongName == "steps4")
+        else if (itOpt->strLongName == "height4")
         {
             HeightSteps = strtol(itOpt->strValue.c_str(), nullptr, 0);
         }
@@ -245,12 +250,29 @@ bool Application::parseOptions()
         {
             MultipleMaterials = true;
         }
+        else if (itOpt->strLongName == "quiet")
+        {
+            TrackgenQuiet = true;
+        }
     }
 
     if (TrackName.empty() || TrackCategory.empty())
     {
         printUsage("No track name or category specified");
         return false;
+    }
+
+    /* quiet: what's printed on stdout (progress, reports) goes nowhere, and the log
+       only has warnings and errors; errors and warnings on stderr still show */
+    if (TrackgenQuiet)
+    {
+        fflush(stdout);
+#ifdef _WIN32
+        (void)freopen("NUL", "w", stdout);
+#else
+        (void)freopen("/dev/null", "w", stdout);
+#endif
+        GfLogDefault.setLevelThreshold(GfLogger::eWarning);
     }
 
     return true;

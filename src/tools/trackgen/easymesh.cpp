@@ -13,6 +13,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <string>
 #include <vector>
 
 #include <robottools.h>
@@ -78,6 +80,8 @@ struct ele
     double xv, yv, xin, yin, R, r, Det;
 
     int new_numb; /* used for renumeration */
+
+    int refused; /* whether new_node() put no node for it (see classify()): until it changes */
 } elem[MAX_NODES * 2];
 
 struct sid
@@ -171,13 +175,26 @@ int in_elem(struct nod *n)
 /*-in_elem-----------------------------------------------------------------*/
 
 /*=========================================================================*/
+/* How much nearer than the circumcircle a node must be for bowyer() to swap a side:
+   four nodes on one circle (to rounding) would otherwise swap the side back and forth
+   for ever */
+static const double BOWYER_INSIDE = 1.0 - 1e-9;
+
 void bowyer(int n, int spac)
 {
     int e, s, swap;
     struct nod vor;
+    /* a pass swaps at least one side: more passes than sides means it's going round */
+    long passes = 0;
 
     do
     {
+        if (++passes > 4L * Ns + 100)
+        {
+            fprintf(stderr, "\nWarning: EasyMesh stopped swapping sides round the node (%f, %f): they kept swapping\n", node[n].x,
+                    node[n].y);
+            break;
+        }
         swap = 0;
         for (s = 0; s < Ns; s++)
         {
@@ -190,7 +207,7 @@ void bowyer(int n, int spac)
                     {
                         vor.x = elem[e].xv;
                         vor.y = elem[e].yv;
-                        if (dist(&vor, &node[n]) < elem[e].R)
+                        if (dist(&vor, &node[n]) < elem[e].R * BOWYER_INSIDE)
                         {
                             swap_side(s);
                             swap = 1;
@@ -206,7 +223,7 @@ void bowyer(int n, int spac)
                         {
                             vor.x = elem[e].xv;
                             vor.y = elem[e].yv;
-                            if (dist(&vor, &node[n]) < elem[e].R)
+                            if (dist(&vor, &node[n]) < elem[e].R * BOWYER_INSIDE)
                             {
                                 swap_side(s);
                                 swap = 1;
@@ -441,6 +458,34 @@ int insert_node(double x, double y, double z, int spac, int prev_n, int prev_s_m
         return -1;
     }
 
+    /* A new node the refinement wanted in an element that's been erased (outside
+       the mesh's boundary: new_node's candidates can fall outside the domain) isn't
+       inserted either. It would split that element, and the new elements aren't
+       erased: triangles outside the boundary, out to the corners of the triangle
+       every node was inserted into, written at (0, 0, 0) */
+    if (spac == ON && elem[e].mark == OFF)
+    {
+        Nn--;
+        memset(&node[Nn], 0, sizeof(node[Nn]));
+        return -1;
+    }
+
+    /* nor one where there's a node already (a corner of the element it's in): it
+       would make triangles of no area, and be asked for again and again */
+    if (spac == ON)
+    {
+        const int corners[3] = {elem[e].i, elem[e].j, elem[e].k};
+        for (int corner : corners)
+        {
+            if (fabs(node[corner].x - x) < 1e-6 && fabs(node[corner].y - y) < 1e-6)
+            {
+                Nn--;
+                memset(&node[Nn], 0, sizeof(node[Nn]));
+                return -1;
+            }
+        }
+    }
+
     /* calculate the spacing function in the new node */
     if (spac == ON)
     {
@@ -463,6 +508,13 @@ int insert_node(double x, double y, double z, int spac, int prev_n, int prev_s_m
     /*---------------+
     |  new elements  |
     +---------------*/
+    /* the element split, and the two new ones: their shapes are new */
+    elem[e].refused = 0;
+    elem[Ne - 2].refused = 0;
+    elem[Ne - 1].refused = 0;
+    elem[Ne - 2].mark = ON;
+    elem[Ne - 1].mark = ON;
+
     elem[Ne - 2].i = Nn - 1;
     elem[Ne - 2].j = k;
     elem[Ne - 2].k = i;
@@ -646,6 +698,15 @@ void swap_side(int s)
 
     ea = side[s].ea;
     eb = side[s].eb;
+    /* both elements change shape: they can be refined again */
+    if (ea != OFF)
+    {
+        elem[ea].refused = 0;
+    }
+    if (eb != OFF)
+    {
+        elem[eb].refused = 0;
+    }
     a = side[s].a;
     b = side[s].b;
     c = side[s].c;
@@ -884,6 +945,29 @@ void erase()
         }
     }
 
+    /* An element with a corner of the triangle every node was inserted into (nodes
+       0 to 2, switched off below) is outside the mesh's boundary. The test above
+       drops those whose other corners are on a closed boundary; one with a corner
+       elsewhere (where the boundary wasn't followed) was kept, and written with
+       that corner unset, at (0, 0, 0): a stray triangle. It's dropped too. */
+    for (e = 0; e < Ne; e++)
+    {
+        if (elem[e].mark != OFF && (elem[e].i < 3 || elem[e].j < 3 || elem[e].k < 3))
+        {
+            const int corners[3] = {elem[e].i, elem[e].j, elem[e].k};
+            fprintf(stderr, "\nWarning: EasyMesh dropped a triangle outside the terrain's boundary, at");
+            for (int corner : corners)
+            {
+                if (corner >= 3)
+                {
+                    fprintf(stderr, " (%f, %f)", node[corner].x, node[corner].y);
+                }
+            }
+            fprintf(stderr, "\n");
+            elem[e].mark = OFF;
+        }
+    }
+
     for (e = 0; e < Ne; e++)
     {
         if (elem[e].ei != OFF && elem[elem[e].ei].mark == OFF)
@@ -1035,6 +1119,13 @@ int classify(void)
 
             elem[e].state = W;
 
+            /* new_node() put no node for it (its node would fall outside the
+               domain, say): as if done, so the refinement goes on with the others */
+            if (elem[e].refused)
+            {
+                elem[e].state = D;
+            }
+
             /*--------------------------+
             |  0.577 is ideal triangle  |
             +--------------------------*/
@@ -1151,15 +1242,52 @@ int classify(void)
 |  This function is very important.                  |
 |  It determines the position of the inserted node.  |
 +---------------------------------------------------*/
-/* Says why new_node() put no node: the mesh then stops being refined (generate_mesh()) */
+/* how many candidate nodes new_node() skipped, by why (see reportSkipped) */
+static std::map<std::string, int> skippedCandidates;
+
+/* Counts why new_node() put no node: that element is refined no further (new_node) */
 static void skipCandidate(const char *reason)
 {
-    fprintf(stderr, "\nWarning: EasyMesh skipped a candidate node (%s): the terrain is refined no further\n", reason);
+    skippedCandidates[reason]++;
 }
 
+/* Says, once a mesh is made, how many candidate nodes were skipped and why: a
+   circumcenter on the side is ordinary (a triangle that's refined enough there),
+   the others are warnings (numbers that went wrong) */
+static void reportSkipped()
+{
+    for (const auto &skipped : skippedCandidates)
+    {
+        if (skipped.first == "circumcenter on the side")
+        {
+            printf("EasyMesh: %d triangles refined no further (their node would be on a side)\n", skipped.second);
+        }
+        else
+        {
+            fprintf(stderr, "\nWarning: EasyMesh skipped %d candidate nodes (%s): those triangles are refined no further\n",
+                    skipped.second, skipped.first.c_str());
+        }
+    }
+    skippedCandidates.clear();
+}
+
+static void new_node_for(int ugly);
+
+/* Puts a node for the ugliest element; when none is put (see skipCandidate, and
+   insert_node's refusals), the element is refused, and the next is refined */
 void new_node(int ugly)
 {
     assert(ugly != OFF);
+    const int before = Nn;
+    new_node_for(ugly);
+    if (Nn == before)
+    {
+        elem[ugly].refused = 1;
+    }
+}
+
+static void new_node_for(int ugly)
+{
 
     int s = OFF, n = 0;
     double xM, yM, zM, p, q, qx, qy, rhoM, rho_M, d;
@@ -2092,10 +2220,13 @@ static void groups(void)
         return;
     }
 
+    /* which of the new numbers have a node (see the triangles below) */
+    std::vector<char> numbered(Nn, 0);
     for (n = 0; n < Nn; n++)
     {
         if (node[n].mark != OFF && node[n].new_numb != OFF)
         {
+            numbered[node[n].new_numb] = 1;
             r_Nn++;
             r_node[node[n].new_numb].x = node[n].x;
             r_node[node[n].new_numb].y = node[n].y;
@@ -2115,10 +2246,43 @@ static void groups(void)
     {
         if (elem[e].mark != OFF && elem[e].new_numb != OFF)
         {
+            /* a triangle with a corner that isn't a node that's written (switched
+               off, or never numbered) would be written with that corner at (0, 0,
+               0): it's reported, and its corners are its first written corner */
+            const int corners[3] = {elem[e].i, elem[e].j, elem[e].k};
+            int good = -1;
+            bool bad = false;
+            for (int corner : corners)
+            {
+                const int number = node[corner].new_numb;
+                if (number < 0 || number >= Nn || !numbered[number])
+                {
+                    bad = true;
+                }
+                else if (good < 0)
+                {
+                    good = number;
+                }
+            }
+            if (bad)
+            {
+                fprintf(stderr, "\nWarning: EasyMesh has a triangle with a corner that isn't in the mesh, at");
+                for (int corner : corners)
+                {
+                    fprintf(stderr, " (%f, %f)", node[corner].x, node[corner].y);
+                }
+                fprintf(stderr, ": it's left out\n");
+                if (good < 0)
+                {
+                    good = 0;
+                }
+            }
             r_Ne++;
-            r_elem[elem[e].new_numb].i = node[elem[e].i].new_numb;
-            r_elem[elem[e].new_numb].j = node[elem[e].j].new_numb;
-            r_elem[elem[e].new_numb].k = node[elem[e].k].new_numb;
+            /* a bad triangle's corners all one (insert_elem_in_group leaves out a
+               triangle two of whose corners are the same) */
+            r_elem[elem[e].new_numb].i = bad ? good : node[elem[e].i].new_numb;
+            r_elem[elem[e].new_numb].j = bad ? good : node[elem[e].j].new_numb;
+            r_elem[elem[e].new_numb].k = bad ? good : node[elem[e].k].new_numb;
             r_elem[elem[e].new_numb].si = side[elem[e].si].new_numb;
             r_elem[elem[e].new_numb].sj = side[elem[e].sj].new_numb;
             r_elem[elem[e].new_numb].sk = side[elem[e].sk].new_numb;
@@ -2237,8 +2401,6 @@ static void draw_ac(Ac3d &ac3d, const char *name)
 
 static void generate_mesh(void)
 {
-    int Nn0;
-
     printf("Load Chains\n");
     load();
     erase();
@@ -2246,18 +2408,16 @@ static void generate_mesh(void)
 
     do
     {
-        Nn0 = Nn;
         new_node(ugly);
         ugly = classify();
         if (Nn > (MAX_NODES / 2 - 2))
         {
             break;
         }
-        if (Nn == Nn0)
-        {
-            break;
-        }
+        /* no node put: new_node() refused that element, and classify() goes on
+           with another (each refusal is one element fewer, so this ends) */
     } while (ugly != OFF);
+    reportSkipped();
 
     neighbours();
     relax();

@@ -44,6 +44,9 @@ extern void CalculateTrack(tTrack * Track, void *TrackHandle, bool bump, bool ra
 extern void generateRaceLine(tTrack* pTrack, const double SideDistExt, const double SideDistInt);
 extern double getTexureOffset(double length);
 
+/* -q|--quiet: no progress or reports on stdout, only errors and warnings (on stderr) */
+extern bool TrackgenQuiet;
+
 #endif /* _TRACKGEN_H_ */
 
 
